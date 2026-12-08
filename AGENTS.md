@@ -9,6 +9,6 @@
 
 ## 2. Guardrails e Memória Ativa
 
-- As regras críticas de protocolo BLE (`0x1011`/`0x1012`/`0x1013` RGB), Step-Ladder, anticondensação (`< 36°C` / `>= 38°C`) e `RunLoop.Mode.common` são carregadas automaticamente via `.agents/rules/00-aprendizados-ativos.md` (`[AL-COOLER-001..015]`).
+- As regras críticas de protocolo BLE (`0x1011`/`0x1012`/`0x1013` RGB), Step-Ladder, anticondensação (`< 36°C` / `>= 38°C`) e `RunLoop.Mode.common` são carregadas automaticamente via `.agents/rules/00-aprendizados-ativos.md` (`[AL-COOLER-001..016]`).
 - Consulte detalhes históricos sob demanda via `rg -n "AL-COOLER-0XX" .agents/aprendizados.md` (não leia o arquivo inteiro no Turno 1).
 - Nunca distribua builds sem validar assinatura ad-hoc no `./build.sh` (CoreBluetooth exige bundle assinado para liberar o entitlement Bluetooth).

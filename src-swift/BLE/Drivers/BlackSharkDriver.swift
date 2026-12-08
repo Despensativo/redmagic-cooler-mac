@@ -41,10 +41,21 @@ final class BlackSharkDriver: CoolerDriver {
     private var pendingWorkItem: DispatchWorkItem?
     private var pendingLightWorkItem: DispatchWorkItem?
     private var initQueryWorkItems: [DispatchWorkItem] = []
+    private enum BR64SmoothAnimation: Equatable {
+        case rainbow
+        case pulseRainbow
+        case pulseMonochrome(RGB)
+    }
+
     private var telemetryPollTimer: Timer?
+    private var smoothLightTimer: Timer?
+    private var activeSmoothAnimation: BR64SmoothAnimation?
+    private var smoothRainbowHue: Double = 0.0
+    private var smoothPulsePhase: Double = 0.0
     private weak var peripheral: CBPeripheral?
     private var lastAppliedCommands: [[UInt8]]?
     private var lastLightingModeByte: UInt8?
+    private var lastAppliedLightFrame: [UInt8]?
     private var lastLoggedTelemetryKey: String?
     private var lastLoggedTelemetryTime: TimeInterval = 0
     private(set) var latestInputVoltsTier: Int?
@@ -53,6 +64,7 @@ final class BlackSharkDriver: CoolerDriver {
     private(set) var reportedLowTecEnabled: Bool?
 
     var supportsLowTec: Bool { is6Max }
+    var isAnimatingLight: Bool { smoothLightTimer != nil }
 
     private var is5Pro: Bool {
         profile.id.contains("5pro") || profile.modelName.contains("5 Pro")
@@ -69,6 +81,11 @@ final class BlackSharkDriver: CoolerDriver {
 
     init(profile: DeviceProfile) {
         self.profile = profile
+    }
+
+    deinit {
+        telemetryPollTimer?.invalidate()
+        smoothLightTimer?.invalidate()
     }
 
     func didConnect(peripheral: CBPeripheral) {
@@ -371,6 +388,114 @@ final class BlackSharkDriver: CoolerDriver {
         writeCoolingFrames(frames, writeChar: writeChar, peripheral: peripheral)
     }
 
+    /// Smooth software HSV animations for BR64 (`0x09` Steady Solid Glow @ 12.5 FPS):
+    /// - Rainbow (`effect 1`): continuous 360° HSV sweep (`2.4°`/tick = 12s cycle)
+    /// - Rainbow Pulse (`effect 2`): continuous HSV sweep (`1.8°`/tick) + cosine pulse (`22%..100%`, never turns off)
+    /// - Monochrome Pulse (`effect 3`): fixed RGB + cosine pulse (`22%..100%`, never turns off)
+    static let smoothRainbowInterval: TimeInterval = 0.08
+    static let smoothRainbowStepDegrees: Double = 2.4
+    static let smoothPulseRainbowStepDegrees: Double = 1.8
+    static let pulseMinScale: Double = 0.22
+    static let pulsePeriodSeconds: TimeInterval = 3.6
+    private static let pulsePhaseStepRadians: Double = (2.0 * .pi) * (smoothRainbowInterval / pulsePeriodSeconds)
+
+    /// Cosine breathing envelope strictly bounded to `[pulseMinScale, 1.0]` (`22%..100%`),
+    /// so LEDs visibly pulse without ever extinguishing to black.
+    static func pulseBrightnessScale(phaseRadians: Double) -> Double {
+        let wave = 0.5 + 0.5 * cos(phaseRadians) // 1.0 at 0/2π, 0.0 at π
+        return pulseMinScale + (1.0 - pulseMinScale) * wave
+    }
+
+    /// Scales a base RGB color by the non-extinguishing pulse envelope (`22%..100%`).
+    static func scaledPulseColor(_ base: RGB, phaseRadians: Double) -> RGB {
+        let scale = pulseBrightnessScale(phaseRadians: phaseRadians)
+        func ch(_ v: UInt8) -> UInt8 {
+            UInt8((Double(v) * scale).rounded().clamped(to: 0.0...255.0))
+        }
+        return RGB(r: ch(base.r), g: ch(base.g), b: ch(base.b))
+    }
+
+    /// Saturated HSV perimeter color (`S=1, V=1`, `max=255, min=0`) for smooth rainbow animation.
+    static func smoothRainbowColor(hueDegrees: Double) -> RGB {
+        var h = hueDegrees.truncatingRemainder(dividingBy: 360.0)
+        if h < 0 { h += 360.0 }
+        func ch(_ x: Double) -> UInt8 {
+            UInt8((x * 255.0).rounded().clamped(to: 0.0...255.0))
+        }
+        if h < 60.0 {
+            return RGB(r: 255, g: ch(h / 60.0), b: 0)
+        } else if h < 120.0 {
+            return RGB(r: ch((120.0 - h) / 60.0), g: 255, b: 0)
+        } else if h < 180.0 {
+            return RGB(r: 0, g: 255, b: ch((h - 120.0) / 60.0))
+        } else if h < 240.0 {
+            return RGB(r: 0, g: ch((240.0 - h) / 60.0), b: 255)
+        } else if h < 300.0 {
+            return RGB(r: ch((h - 240.0) / 60.0), g: 0, b: 255)
+        } else {
+            return RGB(r: 255, g: 0, b: ch((360.0 - h) / 60.0))
+        }
+    }
+
+    private func startSmoothAnimation(_ animation: BR64SmoothAnimation,
+                                      peripheral: CBPeripheral,
+                                      delayFirstFrame: Bool) {
+        stopSmoothAnimation()
+        activeSmoothAnimation = animation
+
+        let writeStep: () -> Void = { [weak self, weak peripheral] in
+            guard let self, let peripheral, let writeChar = self.writeChar,
+                  let current = self.activeSmoothAnimation else { return }
+            let rgb: RGB
+            switch current {
+            case .rainbow:
+                rgb = Self.smoothRainbowColor(hueDegrees: self.smoothRainbowHue)
+                self.smoothRainbowHue = (self.smoothRainbowHue + Self.smoothRainbowStepDegrees)
+                    .truncatingRemainder(dividingBy: 360.0)
+
+            case .pulseRainbow:
+                let base = Self.smoothRainbowColor(hueDegrees: self.smoothRainbowHue)
+                rgb = Self.scaledPulseColor(base, phaseRadians: self.smoothPulsePhase)
+                self.smoothRainbowHue = (self.smoothRainbowHue + Self.smoothPulseRainbowStepDegrees)
+                    .truncatingRemainder(dividingBy: 360.0)
+                self.smoothPulsePhase = (self.smoothPulsePhase + Self.pulsePhaseStepRadians)
+                    .truncatingRemainder(dividingBy: 2.0 * .pi)
+
+            case .pulseMonochrome(let base):
+                rgb = Self.scaledPulseColor(base, phaseRadians: self.smoothPulsePhase)
+                self.smoothPulsePhase = (self.smoothPulsePhase + Self.pulsePhaseStepRadians)
+                    .truncatingRemainder(dividingBy: 2.0 * .pi)
+            }
+            let frame = self.v2LightParamFrame(effect: 4, color: rgb)
+            self.lastAppliedLightFrame = frame
+            peripheral.writeValue(Data(frame), for: writeChar, type: self.preferredWriteType)
+        }
+
+        let startTimer: () -> Void = { [weak self] in
+            guard let self else { return }
+            writeStep()
+            let timer = Timer(timeInterval: Self.smoothRainbowInterval, repeats: true) { _ in
+                writeStep()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.smoothLightTimer = timer
+        }
+
+        if delayFirstFrame {
+            let work = DispatchWorkItem { startTimer() }
+            pendingLightWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+        } else {
+            startTimer()
+        }
+    }
+
+    private func stopSmoothAnimation() {
+        smoothLightTimer?.invalidate()
+        smoothLightTimer = nil
+        activeSmoothAnimation = nil
+    }
+
     func setLight(effect: UInt8, color: RGB, peripheral: CBPeripheral) {
         guard let writeChar else { return }
 
@@ -378,14 +503,49 @@ final class BlackSharkDriver: CoolerDriver {
         let g = (effect == 0) ? 0 : color.g
         let b = (effect == 0) ? 0 : color.b
 
-        pendingLightWorkItem?.cancel()
-        pendingLightWorkItem = nil
-
         if is6Max {
+            let requestedSmooth: BR64SmoothAnimation?
+            switch effect {
+            case 1: requestedSmooth = .rainbow
+            case 2: requestedSmooth = .pulseRainbow
+            case 3: requestedSmooth = .pulseMonochrome(color)
+            default: requestedSmooth = nil
+            }
+
+            if let requestedSmooth {
+                if smoothLightTimer != nil && lastLightingModeByte == 0x00 {
+                    // Already animating: keep running uninterrupted across 30s heartbeats,
+                    // and live-update the monochrome color if the user drags the hue slider.
+                    if activeSmoothAnimation == requestedSmooth {
+                        return
+                    }
+                    if case .pulseMonochrome = activeSmoothAnimation,
+                       case .pulseMonochrome = requestedSmooth {
+                        activeSmoothAnimation = requestedSmooth
+                        return
+                    }
+                }
+                pendingLightWorkItem?.cancel()
+                pendingLightWorkItem = nil
+                let needsModeEnable = (lastLightingModeByte != 0x00)
+                if needsModeEnable {
+                    lastLightingModeByte = 0x00
+                    peripheral.writeValue(Data(v2LightModeCommand(enabled: true)), for: writeChar, type: preferredWriteType)
+                }
+                startSmoothAnimation(requestedSmooth, peripheral: peripheral, delayFirstFrame: needsModeEnable)
+                return
+            }
+
+            stopSmoothAnimation()
+            pendingLightWorkItem?.cancel()
+            pendingLightWorkItem = nil
+
             let targetModeByte: UInt8 = (effect == 0) ? 0x03 : 0x00
-            let paramFrame = Data(v2LightParamFrame(effect: effect, color: color))
+            let paramBytes = v2LightParamFrame(effect: effect, color: color)
+            let paramFrame = Data(paramBytes)
             if lastLightingModeByte != targetModeByte {
                 lastLightingModeByte = targetModeByte
+                lastAppliedLightFrame = (effect == 0) ? nil : paramBytes
                 peripheral.writeValue(Data(v2LightModeCommand(enabled: effect != 0)), for: writeChar, type: preferredWriteType)
                 if effect != 0 {
                     let work = DispatchWorkItem { [weak self, weak peripheral] in
@@ -396,9 +556,17 @@ final class BlackSharkDriver: CoolerDriver {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
                 }
             } else if effect != 0 {
+                guard lastAppliedLightFrame != paramBytes else { return }
+                lastAppliedLightFrame = paramBytes
                 peripheral.writeValue(paramFrame, for: writeChar, type: preferredWriteType)
             }
-        } else if is5Pro {
+            return
+        }
+
+        pendingLightWorkItem?.cancel()
+        pendingLightWorkItem = nil
+
+        if is5Pro {
             // 16-byte frame for 5 Pro
             peripheral.writeValue(Data(v2LightParamFrame(effect: effect, color: color)), for: writeChar, type: preferredWriteType)
         } else {
@@ -525,7 +693,14 @@ final class BlackSharkDriver: CoolerDriver {
             }
             reapplyDesiredCoolingIfNeeded(peripheral: peripheral)
         } else {
-            EventLogger.record("BLACKSHARK — rx [\(rawBytes.count)B]: \(hexStr)")
+            // Suppress routine lighting-parameter write ACKs (`85 01 10 00 01`) to avoid log spam during 12.5 FPS smooth rainbow.
+            let isRoutineLightAck = rawBytes.count == 5
+                && rawBytes[1] == 0x01
+                && rawBytes[2] == 0x10
+                && rawBytes[4] == 0x01
+            if !isRoutineLightAck {
+                EventLogger.record("BLACKSHARK — rx [\(rawBytes.count)B]: \(hexStr)")
+            }
         }
         return update
     }
@@ -533,6 +708,9 @@ final class BlackSharkDriver: CoolerDriver {
     func disconnect() {
         telemetryPollTimer?.invalidate()
         telemetryPollTimer = nil
+        stopSmoothAnimation()
+        smoothRainbowHue = 0.0
+        smoothPulsePhase = 0.0
         pendingWorkItem?.cancel()
         pendingWorkItem = nil
         pendingLightWorkItem?.cancel()
@@ -543,6 +721,7 @@ final class BlackSharkDriver: CoolerDriver {
         desiredFanPercent = nil
         lastAppliedCommands = nil
         lastLightingModeByte = nil
+        lastAppliedLightFrame = nil
         lastLoggedTelemetryKey = nil
         lastLoggedTelemetryTime = 0
         latestInputVoltsTier = nil

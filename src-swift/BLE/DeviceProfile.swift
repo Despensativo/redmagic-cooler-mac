@@ -248,7 +248,7 @@ extension DeviceProfile {
         ratedWatts: 36,
         hasPhysicalPowerSwitch: true,
         hasTelemetryStream: true,
-        nameHints: ["6pro", "cooler 6", "magcooler 6"],
+        nameHints: ["6pro", "pa1246", "红魔散热器6pro", "红魔散热器6", "cooler 6", "magcooler 6"],
         serviceUUID: CBUUID(string: "d52082ad-e805-9f97-9d4e-1c682d9c9ce6"),
         driverFactory: { RedMagicDriver(profile: $0) }
     )
@@ -261,7 +261,7 @@ extension DeviceProfile {
         ratedWatts: 36,
         hasPhysicalPowerSwitch: false,
         hasTelemetryStream: false,
-        nameHints: ["5pro", "cooler 5", "magcooler 5"],
+        nameHints: ["5pro", "红魔散热器5", "cooler 5", "magcooler 5"],
         serviceUUID: CBUUID(string: "d52082ad-e805-9f97-9d4e-1c682d9c9ce6"),
         driverFactory: { RedMagicDriver(profile: $0) }
     )

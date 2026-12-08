@@ -55,11 +55,20 @@ protocol CoolerDriver: AnyObject {
     /// Enables or disables hardware Low-TEC protection (when supported).
     func setLowTec(enabled: Bool, peripheral: CBPeripheral)
 
+    /// Whether this driver is currently streaming continuous software LED animation frames.
+    /// Used by `CoolerBLEManager` to suppress routine per-frame write/readback log spam.
+    var isAnimatingLight: Bool { get }
+
+    /// Called when CoreBluetooth confirms (or fails) a `.withResponse` GATT write.
+    func didFinishWrite(characteristic: CBCharacteristic, error: Error?)
+
     /// Cleans up timers, cancels pending dispatches, and releases references upon disconnect.
     func disconnect()
 }
 
 extension CoolerDriver {
     var supportsLowTec: Bool { false }
+    var isAnimatingLight: Bool { false }
     func setLowTec(enabled: Bool, peripheral: CBPeripheral) {}
+    func didFinishWrite(characteristic: CBCharacteristic, error: Error?) {}
 }

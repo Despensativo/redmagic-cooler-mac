@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// rebuilding the menu, which would close it under the user's cursor.
     var statusCard: StatusCardView!
     var coolerPanel: CoolerPanelView!
+    var targetBar: CoolerTargetBarView!
     var updateBanner: BannerView!
     var devicePicker: DevicePickerView!
     var modeSwitch: ModeSwitchView!
@@ -46,6 +47,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var breathToggle: BreathStyleToggleView!
     var colorPicker: HueSpectrumPickerView!
     var turnOffRow: MenuActionRow!
+    var multiCoolerToggle: MultiCoolerToggleView!
+    var addCoolerRow: MenuActionRow!
     var changeDeviceRow: MenuActionRow!
     var turnOffQuitRow: MenuActionRow!
     var skipUpdateRow: MenuActionRow!
@@ -56,10 +59,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // ── State ────────────────────────────────────────────────────────────────
 
-    /// Which control loop the user has selected. Distinct from the device's
-    /// own mode: in `.auto` the autopilot writes the device mode, in `.manual`
-    /// the slider does.
+    /// Which control loop the user has selected globally (and in `.all` target).
     var appMode: AppMode = .auto
+    /// Which cooler(s) the menu controls currently edit (`Todos` vs individual cooler).
+    var selectedTarget: ControlTarget = .all
+    /// Independent per-cooler control configs keyed by peripheral UUID string.
+    var coolerConfigs: [String: CoolerControlConfig] = [:]
+    /// Per-cooler manual auto-off timers in Multi-Cooler mode.
+    var coolerManualTimers: [UUID: ManualTimer] = [:]
+    /// Coolers whose manual timer has expired until the user acts again.
+    var coolerManualTimedOut: Set<UUID> = []
+    /// Last thermal auto LED color written per cooler UUID (for deduping Thermal ticks).
+    var lastWrittenAutoLedColor: [UUID: RGB] = [:]
+    var lastWrittenAutoLedTime: [UUID: TimeInterval] = [:]
 
     /// The auto-off clock for Manual. Armed whenever Manual is actually
     /// cooling; see `ManualTimer` for why Manual is the mode that needs one.
@@ -93,6 +105,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Discovery results are being shown inside the status menu until the user
     /// explicitly chooses one. This stays true even for a single result.
     var isSelectingDevice = false
+    /// Multi-Cooler mode: user clicked "Add Cooler…" while at least one cooler is already connected.
+    var isAddingDevice = false
 
     /// True briefly after a user-initiated change, while writes are in flight.
     /// Controls are disabled meanwhile so a second command can't race the first,
@@ -213,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func loadSettings() {
         let defaults = UserDefaults.standard
         appMode = AppMode(persisted: defaults.string(forKey: Config.Key.appMode))
+        coolerConfigs = CoolerConfigStore.loadAll(defaults: defaults)
         manualTimer = ManualTimer(timeout: ManualTimer.Timeout(
             persisted: defaults.object(forKey: Config.Key.manualTimeout) as? Int))
 
@@ -286,12 +301,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         evaluateSafetyGovernor()
 
         if !isSafetyGovernorActive {
-            if appMode == .auto, tickCount.isMultiple(of: Config.Timing.autopilotEveryTicks) {
+            if anyConnectedCoolerInAuto(), tickCount.isMultiple(of: Config.Timing.autopilotEveryTicks) {
                 runAutopilot()
             }
         }
         if pendingLedWorkItem == nil {
-            led.updateAutoColor(dieC: thermal.dieTemperatureC, autopilot: autopilot)
+            updateThermalLedsIfNeeded()
         }
 
         // The cooler occasionally drops a write, so re-assert periodically —
@@ -299,8 +314,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ble.isConnected, tickCount.isMultiple(of: Config.Timing.heartbeatEveryTicks) {
             if !isSafetyGovernorActive {
                 ble.reassertCurrentSettings()
-                led.reapply(dieC: thermal.dieTemperatureC, autopilot: autopilot)
-            } else if ble.mode != .off || ble.fanPercent != 0 {
+                reapplyAllLeds()
+            } else if ble.anyCoolerOn {
                 ble.apply(mode: .off, fanPercent: 0)
             }
         }
@@ -337,31 +352,203 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     reapplyActiveMode()
                 }
             } else {
-                // Ensure device remains off while governor is active
-                if ble != nil && ble.isConnected && (ble.mode != .off || ble.fanPercent != 0) {
+                // Ensure every cooler remains off while governor is active
+                if ble != nil && ble.isConnected && ble.anyCoolerOn {
                     ble.apply(mode: .off, fanPercent: 0)
                 }
             }
         }
     }
 
-    /// Re-applies active mode settings when safety governor disengages.
+    // ── Per-cooler config & routing helpers ──────────────────────────────────
+
+    func defaultGlobalConfig() -> CoolerControlConfig {
+        let savedStep = (UserDefaults.standard.object(forKey: Config.Key.manualStep) as? Int)
+            ?? CoolingSliderView.defaultStep
+        return CoolerControlConfig(
+            appMode: appMode,
+            manualStep: savedStep,
+            manualTimeout: manualTimer.timeout,
+            ledEffect: led.effect,
+            breathStyle: led.breathStyle,
+            ledHue: led.hue
+        )
+    }
+
+    func configForCooler(id: UUID) -> CoolerControlConfig {
+        let key = id.uuidString
+        if let existing = coolerConfigs[key] {
+            return existing
+        }
+        let seeded = defaultGlobalConfig()
+        coolerConfigs[key] = seeded
+        CoolerConfigStore.saveAll(coolerConfigs)
+        return seeded
+    }
+
+    func updateConfig(for id: UUID, _ mutate: (inout CoolerControlConfig) -> Void) {
+        var cfg = configForCooler(id: id)
+        mutate(&cfg)
+        coolerConfigs[id.uuidString] = cfg
+        CoolerConfigStore.saveAll(coolerConfigs)
+    }
+
+    func manualTimerForCooler(id: UUID) -> ManualTimer {
+        if let existing = coolerManualTimers[id] {
+            return existing
+        }
+        let cfg = configForCooler(id: id)
+        let created = ManualTimer(timeout: cfg.manualTimeout)
+        coolerManualTimers[id] = created
+        return created
+    }
+
+    func updateManualTimer(for id: UUID, _ mutate: (inout ManualTimer) -> Void) {
+        var timer = manualTimerForCooler(id: id)
+        mutate(&timer)
+        coolerManualTimers[id] = timer
+    }
+
+    func resolvedTargetIDs() -> [UUID] {
+        if case .single(let id) = selectedTarget, ble.coolerInfo(id: id)?.isConnected == true {
+            return [id]
+        }
+        return ble.connectedCoolers.map(\.id)
+    }
+
+    func displayedControlConfig() -> CoolerControlConfig {
+        if case .single(let id) = selectedTarget, ble.coolerInfo(id: id)?.isConnected == true {
+            return configForCooler(id: id)
+        }
+        if let first = ble.connectedCoolers.first, ble.connectedCount == 1 {
+            return configForCooler(id: first.id)
+        }
+        return defaultGlobalConfig()
+    }
+
+    func anyConnectedCoolerInAuto() -> Bool {
+        guard ble != nil else { return appMode == .auto }
+        let connected = ble.connectedCoolers
+        if connected.isEmpty { return appMode == .auto }
+        return connected.contains { configForCooler(id: $0.id).appMode == .auto }
+    }
+
+    func pushLedForCooler(id: UUID, force: Bool = false) {
+        guard ble != nil, let info = ble.coolerInfo(id: id), info.isConnected else { return }
+        let cfg = configForCooler(id: id)
+        switch cfg.ledEffect {
+        case .off:
+            lastWrittenAutoLedColor[id] = nil
+            lastWrittenAutoLedTime[id] = nil
+            ble.setLightForCooler(id: id, effect: LedEffect.DeviceEffect.off.rawValue, color: .black)
+        case .colorful:
+            lastWrittenAutoLedColor[id] = nil
+            lastWrittenAutoLedTime[id] = nil
+            ble.setLightForCooler(id: id, effect: LedEffect.DeviceEffect.rainbow.rawValue, color: .black)
+        case .breath:
+            lastWrittenAutoLedColor[id] = nil
+            lastWrittenAutoLedTime[id] = nil
+            if cfg.breathStyle == .colorful {
+                ble.setLightForCooler(id: id, effect: LedEffect.DeviceEffect.colorfulBreath.rawValue, color: .black)
+            } else {
+                ble.setLightForCooler(id: id, effect: LedEffect.DeviceEffect.monochromeBreath.rawValue, color: cfg.pickedColor)
+            }
+        case .stroke:
+            lastWrittenAutoLedColor[id] = nil
+            lastWrittenAutoLedTime[id] = nil
+            ble.setLightForCooler(id: id, effect: LedEffect.DeviceEffect.steady.rawValue, color: cfg.pickedColor)
+        case .auto:
+            let color = autopilot.heatColor(for: thermal.dieTemperatureC)
+            let now = Date().timeIntervalSince1970
+            let isRedMagicFlashLed = (info.profile.brand == "REDMAGIC")
+            if !force {
+                if isRedMagicFlashLed {
+                    let elapsed = now - (lastWrittenAutoLedTime[id] ?? 0)
+                    if RedMagicDriver.shouldSkipFiveProThermalUpdate(previous: lastWrittenAutoLedColor[id],
+                                                                     next: color,
+                                                                     elapsed: elapsed) {
+                        return
+                    }
+                } else if lastWrittenAutoLedColor[id] == color {
+                    return
+                }
+            }
+            lastWrittenAutoLedColor[id] = color
+            lastWrittenAutoLedTime[id] = now
+            let tag = CoolerConfigStore.shortModelName(for: info.profile)
+            EventLogger.record("LedController [\(tag)] — updateAutoColor: die=\(thermal.dieTemperatureC.map { String(format: "%.1f°C", $0) } ?? "nil"), color=RGB(\(color.r),\(color.g),\(color.b))")
+            ble.setLightForCooler(id: id, effect: LedEffect.DeviceEffect.steady.rawValue, color: color)
+        }
+    }
+
+    func updateThermalLedsIfNeeded() {
+        guard ble != nil, ble.isConnected else { return }
+        for cooler in ble.connectedCoolers {
+            if configForCooler(id: cooler.id).ledEffect == .auto {
+                pushLedForCooler(id: cooler.id, force: false)
+            }
+        }
+    }
+
+    func reapplyAllLeds() {
+        guard ble != nil, ble.isConnected else { return }
+        for cooler in ble.connectedCoolers {
+            lastWrittenAutoLedColor[cooler.id] = nil
+            lastWrittenAutoLedTime[cooler.id] = nil
+            pushLedForCooler(id: cooler.id, force: true)
+        }
+    }
+
+    func applyHardwareForCooler(id: UUID, force: Bool = false) {
+        guard ble != nil, let info = ble.coolerInfo(id: id), info.isConnected else { return }
+        if isSafetyGovernorActive {
+            ble.applyToCooler(id: id, mode: .off, fanPercent: 0)
+            return
+        }
+        let cfg = configForCooler(id: id)
+        switch cfg.appMode {
+        case .auto:
+            let decision = autopilot.evaluate(thermalState: thermal.thermalState,
+                                              dieC: thermal.dieTemperatureC,
+                                              now: Date().timeIntervalSince1970)
+            let tier = decision.tier
+            if force || info.mode != tier.mode || info.fanPercent != tier.fanPercent {
+                ble.applyToCooler(id: id, mode: tier.mode, fanPercent: tier.fanPercent)
+            }
+        case .manual:
+            let step = CoolingSliderView.steps[cfg.manualStep.clamped(to: CoolingSliderView.indexRange)]
+            if step.mode.isOn && !coolerManualTimedOut.contains(id) {
+                updateManualTimer(for: id) { timer in
+                    if timer.deadline == nil && timer.timeout != .unlimited {
+                        timer.start()
+                    }
+                }
+                ble.applyToCooler(id: id, mode: step.mode, fanPercent: step.fanPercent)
+            } else {
+                ble.applyToCooler(id: id, mode: .off, fanPercent: 0)
+            }
+        case .turbo:
+            ble.applyToCooler(id: id, mode: .max, fanPercent: 100)
+        }
+    }
+
+    /// Re-applies active mode settings across all connected coolers when safety governor disengages.
     func reapplyActiveMode() {
         guard !isSafetyGovernorActive else { return }
-        if appMode == .auto {
+        if anyConnectedCoolerInAuto() {
             autopilot.resetStandby(isStandby: true)
         }
         syncHardwareToActiveMode(force: true)
     }
 
-    /// Synchronizes the connected cooler's hardware state with `appMode`
+    /// Synchronizes every connected cooler's hardware state with its own `CoolerControlConfig`
     /// (on connect, reconnect, wake from sleep, or Safety Governor re-arm).
     func syncHardwareToActiveMode(force: Bool = false) {
         guard ble != nil, ble.isConnected else { return }
         expireManualTimerIfDue()
         let wasSafetyActive = isSafetyGovernorActive
         evaluateSafetyGovernor(reapplyOnClear: false)
-        if wasSafetyActive && !isSafetyGovernorActive && appMode == .auto {
+        if wasSafetyActive && !isSafetyGovernorActive && anyConnectedCoolerInAuto() {
             autopilot.resetStandby(isStandby: true)
         }
 
@@ -371,39 +558,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        switch appMode {
-        case .auto:
-            runAutopilot(force: force)
-        case .manual:
-            let rawStep = UserDefaults.standard.object(forKey: Config.Key.manualStep) as? Int ?? 0
-            let index = rawStep.clamped(to: CoolingSliderView.indexRange)
-            let step = CoolingSliderView.steps[index]
-            if step.mode.isOn && !manualTimedOut {
-                if manualTimer.deadline == nil && manualTimer.timeout != .unlimited {
-                    manualTimer.start()
-                }
-                ble.apply(mode: step.mode, fanPercent: step.fanPercent)
+        var ranAuto = false
+        for cooler in ble.connectedCoolers {
+            let cfg = configForCooler(id: cooler.id)
+            if cfg.appMode == .auto {
+                ranAuto = true
             } else {
-                ble.apply(mode: .off, fanPercent: 0)
+                applyHardwareForCooler(id: cooler.id, force: force)
             }
-            scheduleLedReassertion()
-        case .turbo:
-            ble.apply(mode: .max, fanPercent: 100)
+        }
+        if ranAuto {
+            runAutopilot(force: force)
+        } else {
             scheduleLedReassertion()
         }
     }
 
-    /// Evaluates the autopilot and applies its decision, if anything changed (or if forced).
+    /// Evaluates the autopilot once and applies its decision to every connected cooler in `.auto`.
     func runAutopilot(force: Bool = false) {
         guard ble != nil, ble.isConnected, !isSafetyGovernorActive else { return }
+        let autoCoolers = ble.connectedCoolers.filter { configForCooler(id: $0.id).appMode == .auto }
+        guard !autoCoolers.isEmpty else { return }
+
         let decision = autopilot.evaluate(thermalState: thermal.thermalState,
                                           dieC: thermal.dieTemperatureC,
                                           now: Date().timeIntervalSince1970)
         let tier = decision.tier
-        guard force || tier.mode != ble.mode || tier.fanPercent != ble.fanPercent else { return }
-
+        var anyChanged = false
+        for cooler in autoCoolers {
+            if force || tier.mode != cooler.mode || tier.fanPercent != cooler.fanPercent {
+                ble.applyToCooler(id: cooler.id, mode: tier.mode, fanPercent: tier.fanPercent)
+                anyChanged = true
+            }
+        }
+        guard anyChanged else { return }
         EventLogger.record("\(decision.reason)  → cooler \(tier.label), fan \(tier.fanPercent)%")
-        ble.apply(mode: tier.mode, fanPercent: tier.fanPercent)
         scheduleLedReassertion()
     }
 
@@ -437,9 +626,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pendingLedWorkItem?.cancel()
         pendingLedFollowUpWorkItem?.cancel()
         led.invalidateCache()
+        lastWrittenAutoLedColor.removeAll()
+        lastWrittenAutoLedTime.removeAll()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.led.reapply(dieC: self.thermal.dieTemperatureC, autopilot: self.autopilot)
+            self.reapplyAllLeds()
             self.pendingLedWorkItem = nil
         }
         pendingLedWorkItem = work
@@ -449,7 +640,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.pendingLedFollowUpWorkItem = nil
             if self.ble.isConnected && self.pendingLedWorkItem == nil {
-                self.led.reapply(dieC: self.thermal.dieTemperatureC, autopilot: self.autopilot)
+                self.reapplyAllLeds()
             }
         }
         pendingLedFollowUpWorkItem = followUp

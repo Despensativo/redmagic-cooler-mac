@@ -234,12 +234,69 @@ func runTests() {
     assert(studioHot.r == 255 && studioHot.g == 0 && studioHot.b == 0, "Expected red for Mac Studio at 86°C")
     print("  ✅ Mac Studio: 50°C -> Blue, 86°C -> Pure Red LED")
 
+    assert(RedMagicDriver.encodeFanByte(percent: 0, is5Pro: true) == 0, "5 Pro fan 0% -> raw 0")
+    // REDMAGIC full lineup (4 Pro / 5 Pro / 6 Pro / 6 Pro+ / 8 Pro) — aligned with CN Touwan V3.4.0.202610301050
+    assert(RedMagicDriver.encodeFanByte(percent: 40, is5Pro: true) == 40, "5 Pro fan 40% -> raw 40 (0x28)")
+    assert(RedMagicDriver.encodeFanByte(percent: 100, is5Pro: true) == 80, "5 Pro fan 100% -> raw 80 (0x50, Touwan max)")
+    assert(RedMagicDriver.encodeFanByte(percent: 100, profile: .magcooler4Pro) == 80, "4 Pro fan 100% -> raw 80")
+    assert(RedMagicDriver.encodeFanByte(percent: 40, profile: .vcCooler6Pro) == 40, "6 Pro gear 0 -> 40")
+    assert(RedMagicDriver.encodeFanByte(percent: 70, profile: .vcCooler6ProPlus) == 64, "6 Pro+ gear 4 (mid) -> 64")
+    assert(RedMagicDriver.encodeFanByte(percent: 100, profile: .magcooler8Pro) == 80, "8 Pro gear 8 (max) -> 80, never 100")
+    assert(RedMagicDriver.modernGearBytes.contains(RedMagicDriver.encodeFanByte(percent: 80, profile: .magcooler8Pro)),
+           "8 Pro must snap to official 9-gear table [40,46,52,58,64,68,72,76,80]")
+    assert(RedMagicDriver.decodeFanPercent(raw: 80, is5Pro: true) == 100, "5 Pro raw 80 -> 100%")
+    assert(RedMagicDriver.decodeFanPercent(raw: 40, is5Pro: true) == 40, "5 Pro raw 40 -> 40%")
+    for rmProfile in [DeviceProfile.magcooler4Pro, .magcooler5Pro, .vcCooler6Pro, .vcCooler6ProPlus, .magcooler8Pro] {
+        let drv = RedMagicDriver(profile: rmProfile)
+        assert(drv.notifyingUUIDs.contains(CBUUID(string: "1015")), "\(rmProfile.id) must subscribe to 0x1015 STATUS")
+        assert(!drv.notifyingUUIDs.contains(CBUUID(string: "1016")), "\(rmProfile.id) must never subscribe to 0x1016 LOGGER")
+        assert(RedMagicDriver.shouldDeferHueWriteUntilMouseUp(profile: rmProfile),
+               "\(rmProfile.id) must defer hue writes until mouseUp (matching Touwan C7288e0)")
+    }
+    assert(!RedMagicDriver.supportsOverclock(profile: .magcooler4Pro) && !RedMagicDriver.supportsOverclock(profile: .magcooler5Pro),
+           "4 Pro and 5 Pro must never write Overclock 0x1017")
+    assert(RedMagicDriver.supportsOverclock(profile: .vcCooler6Pro)
+           && RedMagicDriver.supportsOverclock(profile: .vcCooler6ProPlus)
+           && RedMagicDriver.supportsOverclock(profile: .magcooler8Pro),
+           "6 Pro, 6 Pro+, and 8 Pro must support Overclock 0x1017")
+    assert(RedMagicDriver.supportsInternalAutoTemp(profile: .vcCooler6Pro)
+           && !RedMagicDriver.supportsInternalAutoTemp(profile: .magcooler5Pro),
+           "6 Pro/6 Pro+/8 Pro disable internal ITC 0x1018 on connect; 5 Pro skips write")
+    assert(RedMagicDriver.decodeTemperatureC(rawByte: 0x14, profile: .vcCooler6Pro) == 20, "6 Pro raw 20 -> 20°C")
+    assert(RedMagicDriver.decodeTemperatureC(rawByte: 0xFE, profile: .vcCooler6Pro) == -2, "6 Pro signed subzero 0xFE -> -2°C")
+    assert(RedMagicDriver.decodeTemperatureC(rawByte: 0x14, profile: .magcooler8Pro) == 14, "8 Pro applies official -6°C offset (20 -> 14°C)")
+    assert(RedMagicDriver.decode8ProFanRPM([0x15, 0x7C]) == 5500, "8 Pro RPM must decode Big-Endian (0x157C -> 5500)")
+    assert(RedMagicDriver.decode8ProWatts(36) == 36 && RedMagicDriver.decode8ProWatts(0xFF) == nil, "8 Pro Watts valid range 0...50W")
+    assert(DeviceProfile.matching(deviceName: "PA1246")?.id == "rm-vccooler-6pro", "PA1246 must match 6 Pro")
+    assert(DeviceProfile.matching(deviceName: "红魔散热器6pro")?.id == "rm-vccooler-6pro", "CN 6 Pro name must match")
+    assert(DeviceProfile.matching(deviceName: "REDMAGIC Cooler 6 pro+")?.id == "rm-vccooler-6proplus", "6 Pro+ official name must match")
+    assert(DeviceProfile.matching(deviceName: "红魔散热器5")?.id == "rm-magcooler-5pro", "CN 5 Lite/5 name must match")
     assert(RedMagicDriver.encodeLightPayload(effect: 4, color: RGB(r: 0, g: 100, b: 255), is5Pro: true) == [0x04, 0x00, 0x64, 0xFF],
-           "5 Pro blue LED must use [effect, R, G, B] wire order (never BGR [04 FF 64 00])")
+           "5 Pro solid/thermal blue LED must use official Touwan 0x04 [0x04, R, G, B]")
     assert(RedMagicDriver.encodeLightPayload(effect: 4, color: RGB(r: 255, g: 0, b: 0), is5Pro: true) == [0x04, 0xFF, 0x00, 0x00],
-           "5 Pro red LED must map to [0x04, 0xFF, 0x00, 0x00]")
-    assert(RedMagicDriver.encodeLightPayload(effect: 0, color: .black, is5Pro: true) == [0x04, 0x00, 0x00, 0x00],
-           "5 Pro LED off must map to steady black [0x04, 0x00, 0x00, 0x00]")
+           "5 Pro solid red LED must map to [0x04, 0xFF, 0x00, 0x00]")
+    assert(RedMagicDriver.encodeLightPayload(effect: 3, color: RGB(r: 224, g: 0, b: 255), is5Pro: true) == [0x03, 0xE0, 0x00, 0xFF],
+           "5 Pro monochrome breath LED must map to [0x03, 0xE0, 0x00, 0xFF]")
+    assert(RedMagicDriver.encodeLightPayload(effect: 0, color: .black, is5Pro: true) == [0x06, 0x00, 0x00, 0x00],
+           "5 Pro LED off must map to [0x06, 0x00, 0x00, 0x00] (official Touwan C7291f0)")
+    assert(RedMagicDriver.encodeLightPayload(effect: 1, color: .black, is5Pro: true) == [0x01, 0x00, 0x00, 0x00],
+           "5 Pro Rainbow must map to [0x01, 0x00, 0x00, 0x00]")
+    assert(RedMagicDriver.encodeLightPayload(effect: 2, color: .black, is5Pro: true) == [0x02, 0x00, 0x00, 0x00],
+           "5 Pro Rainbow Pulse must map to native hardware [0x02, 0x00, 0x00, 0x00]")
+    assert(!RedMagicDriver.shouldDeferHueWriteUntilMouseUp(profile: .blackSharkMagCooler6Max),
+           "Black Shark 6 Max keeps live real-time hue updates during drag")
+    assert(RedMagicDriver.shouldSkipFiveProThermalUpdate(previous: RGB(r: 255, g: 150, b: 0), next: RGB(r: 255, g: 155, b: 0), elapsed: 1.0),
+           "REDMAGIC thermal throttle must skip small 1s jitter to protect flash-backed 0x1013")
+    assert(RedMagicDriver.shouldSkipFiveProThermalUpdate(previous: RGB(r: 255, g: 150, b: 0), next: RGB(r: 255, g: 165, b: 0), elapsed: 3.0),
+           "REDMAGIC thermal throttle must skip <32 channel delta even after 2.5s")
+    assert(!RedMagicDriver.shouldSkipFiveProThermalUpdate(previous: RGB(r: 255, g: 150, b: 0), next: RGB(r: 255, g: 100, b: 0), elapsed: 3.0),
+           "REDMAGIC thermal throttle must allow >=32 channel shift after 2.5s")
+    assert(!RedMagicDriver.shouldSkipFiveProThermalUpdate(previous: RGB(r: 255, g: 20, b: 0), next: RGB(r: 255, g: 0, b: 0), elapsed: 1.0),
+           "REDMAGIC thermal throttle must allow pure Red endpoint after 0.65s")
+    assert(RedMagicDriver.encodeLightPayload(effect: 4, color: RGB(r: 0, g: 100, b: 255), is5Pro: false) == [0x04, 0x00, 0x64, 0xFF],
+           "6 Pro / 8 Pro solid LED must keep [0x04, R, G, B]")
+    assert(RedMagicDriver.encodeLightPayload(effect: 0, color: .black, is5Pro: false) == [0x06, 0x00, 0x00, 0x00],
+           "6 Pro / 8 Pro LED off must use official Touwan [0x06, 0x00, 0x00, 0x00]")
     for model in ["MacBook Air", "MacBook Pro", "Mac Studio"] {
         var temp = 35.0
         while temp <= 95.0 {
@@ -251,7 +308,7 @@ func runTests() {
             temp += 0.5
         }
     }
-    print("  ✅ REDMAGIC 5 Pro 0x1013 [effect,R,G,B] wire encoding & HSV perimeter sweep verified")
+    print("  ✅ REDMAGIC 5 Pro 0x1013 (0x03 Solid RGB / 0x06 Off) & 6 Pro wire encoding + HSV perimeter sweep verified")
 
     // 9. Hardware Profile Telemetry & Multi-Brand Verification
     print("\n📡 Testing Multi-Brand Telemetry Capabilities...")
@@ -347,14 +404,43 @@ func runTests() {
     assert(AppVersion("v3.1")! == AppVersion("3.1.0")!)
     print("  ✅ ManualTimer & AppVersion: Expiry and semantic version comparison verified")
 
-    // G. ThermalMonitor Dual CPU + GPU Silicon Telemetry & Cache
+    // G. ThermalMonitor AppleSMC Key Classification, Decoding & Dual CPU + GPU Telemetry
+    assert(ThermalMonitor.fromFourCC(ThermalMonitor.fourCC("Tp0C")) == "Tp0C")
+    assert(ThermalMonitor.classifySMCKey("Te04") == .cpu)
+    assert(ThermalMonitor.classifySMCKey("Tp0C") == .cpu)
+    assert(ThermalMonitor.classifySMCKey("Tg04") == .gpu)
+    assert(ThermalMonitor.classifySMCKey("Tg1s") == .gpu)
+    assert(ThermalMonitor.classifySMCKey("Ts00") == .soc)
+    assert(ThermalMonitor.classifySMCKey("Ts0P") == nil, "Palm-rest sensor Ts0P must not be classified as SoC")
+    assert(ThermalMonitor.classifySMCKey("Ts1P") == nil, "Palm-rest sensor Ts1P must not be classified as SoC")
+    assert(ThermalMonitor.classifySMCKey("TB0T") == .battery)
+    assert(ThermalMonitor.classifySMCKey("TH0T") == .storage)
+    assert(ThermalMonitor.classifySMCKey("TPD0") == nil, "Uppercase PMU1 die TPD0 must not collide with CPU Tp*")
+    assert(ThermalMonitor.classifySMCKey("TRD0") == nil, "PMU2 die TRD0 must not collide with GPU Tg*")
+    assert(ThermalMonitor.classifySMCKey("TCMb") == nil, "Uncalibrated/board diode TCMb must not match Intel TC0*")
+    assert(ThermalMonitor.classifySMCKey("TVD0") == nil)
+    assert(ThermalMonitor.classifySMCKey("Ta00") == nil)
+    assert(ThermalMonitor.classifySMCKey("TC0D") == .intelCPU)
+    assert(ThermalMonitor.classifySMCKey("TG0D") == .intelGPU)
+
+    // IEEE 754 LE float (`flt `) = 74.5°C -> 0x42950000 -> [0x00, 0x00, 0x95, 0x42]
+    let decodedFlt = ThermalMonitor.decodeSMCValue(
+        dataType: ThermalMonitor.smcTypeFloat, dataSize: 4, bytes: [0x00, 0x00, 0x95, 0x42]
+    )
+    assert(decodedFlt != nil && abs(decodedFlt! - 74.5) < 0.001, "Expected 74.5°C from flt, got \(String(describing: decodedFlt))")
+    // Signed 8.8 big-endian fixed-point (`sp78`) = 68.25°C -> (68 << 8) | 64 = 0x4440
+    let decodedSP78 = ThermalMonitor.decodeSMCValue(
+        dataType: ThermalMonitor.smcTypeSP78, dataSize: 2, bytes: [0x44, 0x40]
+    )
+    assert(decodedSP78 != nil && abs(decodedSP78! - 68.25) < 0.001, "Expected 68.25°C from sp78, got \(String(describing: decodedSP78))")
+
     let tReading = ThermalMonitor.read()
     if let die = tReading.dieTemperatureC {
         assert((1...130).contains(die), "Die temperature must be within plausible range 1..130°C, got \(die)")
         if let cpu = tReading.cpuTempC, let gpu = tReading.gpuTempC {
             assert(abs(die - max(cpu, gpu)) < 0.001, "dieTemperatureC must equal max(cpu, gpu)")
         }
-        print("  ✅ ThermalMonitor Dual Telemetry: Die \(String(format: "%.1f°C", die)) (CPU: \(tReading.cpuTempC.map { String(format: "%.1f°C", $0) } ?? "nil"), GPU: \(tReading.gpuTempC.map { String(format: "%.1f°C", $0) } ?? "nil"))")
+        print("  ✅ ThermalMonitor AppleSMC + Dual Telemetry: Die \(String(format: "%.1f°C", die)) (CPU: \(tReading.cpuTempC.map { String(format: "%.1f°C", $0) } ?? "nil"), GPU: \(tReading.gpuTempC.map { String(format: "%.1f°C", $0) } ?? "nil"))")
     } else {
         print("  ℹ️ ThermalMonitor: Non-Apple-Silicon or headless environment (state: \(tReading.thermalState))")
     }
@@ -506,6 +592,28 @@ func runTests() {
         0x10, 0x01, 0x10, 0x00, 0x00, 0x09, 0xff, 0x00, 0x64, 0x01, 0x10, 0x80, 0xff, 0x00, 0x00, 0x00
     ])
 
+    // Smooth software HSV rainbow sweep for BR64 (saturated perimeter, wraparound, continuous step deltas)
+    assert(BlackSharkDriver.smoothRainbowColor(hueDegrees: 0) == RGB(r: 255, g: 0, b: 0))
+    assert(BlackSharkDriver.smoothRainbowColor(hueDegrees: 60) == RGB(r: 255, g: 255, b: 0))
+    assert(BlackSharkDriver.smoothRainbowColor(hueDegrees: 120) == RGB(r: 0, g: 255, b: 0))
+    assert(BlackSharkDriver.smoothRainbowColor(hueDegrees: 180) == RGB(r: 0, g: 255, b: 255))
+    assert(BlackSharkDriver.smoothRainbowColor(hueDegrees: 240) == RGB(r: 0, g: 0, b: 255))
+    assert(BlackSharkDriver.smoothRainbowColor(hueDegrees: 300) == RGB(r: 255, g: 0, b: 255))
+    assert(BlackSharkDriver.smoothRainbowColor(hueDegrees: 360) == RGB(r: 255, g: 0, b: 0))
+    var prevRainbow = BlackSharkDriver.smoothRainbowColor(hueDegrees: 0)
+    var stepHue = BlackSharkDriver.smoothRainbowStepDegrees
+    while stepHue <= 360.0 {
+        let cur = BlackSharkDriver.smoothRainbowColor(hueDegrees: stepHue)
+        assert(max(cur.r, cur.g, cur.b) == 255 && min(cur.r, cur.g, cur.b) == 0,
+               "Smooth rainbow must stay on saturated HSV perimeter at \(stepHue)°")
+        let maxDelta = max(abs(Int(cur.r) - Int(prevRainbow.r)),
+                           abs(Int(cur.g) - Int(prevRainbow.g)),
+                           abs(Int(cur.b) - Int(prevRainbow.b)))
+        assert(maxDelta <= 12, "Smooth rainbow step delta too jerky (\(maxDelta)) at \(stepHue)°")
+        prevRainbow = cur
+        stepHue += BlackSharkDriver.smoothRainbowStepDegrees
+    }
+
     // Telemetry decoding (cold/hot/RPM/watts/inputVoltsTier) + PD tier throttling
     if case .telemetry(let br64Telem) = br64Driver.parseUpdate([0x0B, 0x06, 0x20, 0x00, 0xFE, 0x28, 0x88, 0x13, 0x28, 0x0F, 0x02]) {
         assert(br64Telem.coldC == -2 && br64Telem.hotC == 40 && br64Telem.fanRPM == 5000,
@@ -588,6 +696,107 @@ func runTests() {
     assert(DeviceProfile.matching(deviceName: "",
                                   advertisementData: [CBAdvertisementDataManufacturerDataKey: Data([0x8F, 0x03, 0x00])])?.brand == "Black Shark")
     print("  ✅ Change Device Rescan & Black Shark Discovery: One-shot legacy migration + A0A0/BR52/unnamed matching verified")
+
+    // M. BR64 Non-Extinguishing Smooth Pulse (Monochrome & Rainbow)
+    let pulsePeak = BlackSharkDriver.pulseBrightnessScale(phaseRadians: 0)
+    let pulseTrough = BlackSharkDriver.pulseBrightnessScale(phaseRadians: .pi)
+    assert(abs(pulsePeak - 1.0) < 0.001, "Pulse peak must reach 1.0, got \(pulsePeak)")
+    assert(abs(pulseTrough - BlackSharkDriver.pulseMinScale) < 0.001,
+           "Pulse trough must hold min floor \(BlackSharkDriver.pulseMinScale), got \(pulseTrough)")
+    assert(pulseTrough >= 0.20, "Pulse floor must never drop near zero / turn LEDs off")
+    for deg in stride(from: 0.0, through: 360.0, by: 5.0) {
+        let rad = deg * .pi / 180.0
+        let s = BlackSharkDriver.pulseBrightnessScale(phaseRadians: rad)
+        assert(s >= BlackSharkDriver.pulseMinScale - 0.0001 && s <= 1.0001)
+        let monoSample = BlackSharkDriver.scaledPulseColor(RGB(r: 0, g: 100, b: 255), phaseRadians: rad)
+        assert(max(monoSample.r, monoSample.g, monoSample.b) >= 55,
+               "Monochrome pulse must remain visibly lit at \(deg)°, got \(monoSample)")
+        let rainbowBase = BlackSharkDriver.smoothRainbowColor(hueDegrees: deg)
+        let rainbowPulse = BlackSharkDriver.scaledPulseColor(rainbowBase, phaseRadians: rad)
+        assert(max(rainbowPulse.r, rainbowPulse.g, rainbowPulse.b) >= 55,
+               "Rainbow pulse must remain visibly lit at \(deg)°, got \(rainbowPulse)")
+    }
+    print("  ✅ BR64 Smooth Pulse (Monochrome & Rainbow): Non-extinguishing 22%..100% envelope verified")
+
+    // N. Multi-Cooler Persistence, Deduplication & Compact Panel Formatting
+    let multiSuiteName = "com.smartcooler.test.multi.\(UUID().uuidString)"
+    let multiDefaults = UserDefaults(suiteName: multiSuiteName)!
+    defer { multiDefaults.removePersistentDomain(forName: multiSuiteName) }
+
+    let bsUUID = UUID().uuidString
+    let rmUUID = UUID().uuidString
+    // Single mode replaces list
+    let singleList = CoolerBLEManager.upsertSavedCooler(uuid: bsUUID, profileId: "bs-magcooler-6max",
+                                                        multiEnabled: false, defaults: multiDefaults)
+    assert(singleList.count == 1 && singleList[0].uuid == bsUUID)
+    // Multi mode appends 2nd cooler while preserving 1st
+    let multiList = CoolerBLEManager.upsertSavedCooler(uuid: rmUUID, profileId: "rm-magcooler-5pro",
+                                                       multiEnabled: true, defaults: multiDefaults)
+    assert(multiList.count == 2 && multiList[0].uuid == bsUUID && multiList[1].uuid == rmUUID)
+    // Duplicate upsert keeps count at 2
+    let dedupList = CoolerBLEManager.upsertSavedCooler(uuid: bsUUID, profileId: "bs-magcooler-6max",
+                                                       multiEnabled: true, defaults: multiDefaults)
+    assert(dedupList.count == 2)
+    assert(CoolerBLEManager.loadSavedCoolers(defaults: multiDefaults) == dedupList)
+    // Removing primary promotes secondary to primary PreferredDeviceUUID
+    let afterRemove = CoolerBLEManager.removeSavedCooler(uuid: bsUUID, defaults: multiDefaults)
+    assert(afterRemove.count == 1 && afterRemove[0].uuid == rmUUID)
+    assert(multiDefaults.string(forKey: Config.Key.preferredDevice) == rmUUID)
+
+    let sampleBSInfo = CoolerBLEManager.ConnectedCoolerInfo(
+        id: UUID(), name: "Black Shark MagCooler 6Max",
+        profile: .blackSharkMagCooler6Max, phase: .ready,
+        mode: .max, fanPercent: 100,
+        telemetry: CoolerTelemetry(coldC: 8, hotC: 46, ambientC: 0, fanRPM: 5700, watts: 40, inputVoltsTier: 15),
+        lowTecEnabled: false, mountAttached: nil, supportsLowTec: true
+    )
+    let sampleRMInfo = CoolerBLEManager.ConnectedCoolerInfo(
+        id: UUID(), name: "RM Magcooler 5pro",
+        profile: .magcooler5Pro, phase: .ready,
+        mode: .max, fanPercent: 100,
+        telemetry: nil, lowTecEnabled: nil, mountAttached: true, supportsLowTec: false
+    )
+    assert(CoolerPanelView.formatCompactCoolerSummary(sampleBSInfo, mode: .max, fanPercent: 100, appMode: .auto)
+           == "6 Max · 8°C/46°C · 40W · Auto")
+    assert(CoolerPanelView.formatCompactCoolerSummary(sampleRMInfo, mode: .medium, fanPercent: 75, appMode: .manual)
+           == "5 Pro · 75% · Manual")
+    assert(CoolerPanelView.formatCompactCoolerSummary(sampleRMInfo, mode: .off, fanPercent: 0, appMode: .manual)
+           == "5 Pro · Standby · Off")
+
+    // Per-cooler target tab labels & duplicate disambiguation
+    let tabsDistinct = CoolerConfigStore.tabLabels(for: [sampleBSInfo, sampleRMInfo])
+    assert(tabsDistinct.map(\.label) == ["6 Max", "5 Pro"], "Expected [6 Max, 5 Pro], got \(tabsDistinct.map(\.label))")
+
+    let sampleBS5Info = CoolerBLEManager.ConnectedCoolerInfo(
+        id: UUID(), name: "Black Shark MagCooler 5 Pro",
+        profile: .blackSharkMagCooler5Pro, phase: .ready,
+        mode: .low, fanPercent: 40,
+        telemetry: nil, lowTecEnabled: nil, mountAttached: nil, supportsLowTec: false
+    )
+    let tabsSameModelDifferentBrand = CoolerConfigStore.tabLabels(for: [sampleBS5Info, sampleRMInfo])
+    assert(tabsSameModelDifferentBrand.map(\.label) == ["BS 5 Pro", "RM 5 Pro"],
+           "Expected brand disambiguation [BS 5 Pro, RM 5 Pro], got \(tabsSameModelDifferentBrand.map(\.label))")
+
+    let sampleBSInfo2 = CoolerBLEManager.ConnectedCoolerInfo(
+        id: UUID(), name: "Black Shark MagCooler 6Max",
+        profile: .blackSharkMagCooler6Max, phase: .ready,
+        mode: .max, fanPercent: 100,
+        telemetry: nil, lowTecEnabled: false, mountAttached: nil, supportsLowTec: true
+    )
+    let tabsIdentical = CoolerConfigStore.tabLabels(for: [sampleBSInfo, sampleBSInfo2])
+    assert(tabsIdentical.map(\.label) == ["BS 6 Max #1", "BS 6 Max #2"],
+           "Expected numbered disambiguation, got \(tabsIdentical.map(\.label))")
+
+    // Independent per-cooler config persistence round-trip
+    let cfgA = CoolerControlConfig(appMode: .auto, manualStep: 6, manualTimeout: .oneHour,
+                                   ledEffect: .auto, breathStyle: .colorful, ledHue: 0.25)
+    let cfgB = CoolerControlConfig(appMode: .manual, manualStep: 4, manualTimeout: .twoHours,
+                                   ledEffect: .colorful, breathStyle: .monochrome, ledHue: 0.80)
+    CoolerConfigStore.saveAll([bsUUID: cfgA, rmUUID: cfgB], defaults: multiDefaults)
+    let loadedCfgs = CoolerConfigStore.loadAll(defaults: multiDefaults)
+    assert(loadedCfgs[bsUUID] == cfgA && loadedCfgs[rmUUID] == cfgB,
+           "Per-cooler configs must round-trip independently without clobbering each other")
+    print("  ✅ Multi-Cooler (2+) & Target Tabs: Independent configs, tab disambiguation & compact summaries verified")
 
     print("\n🎉 ALL TESTS PASSED! Deterministic Step-Ladder, Asymmetric Hysteresis, Dwell & Velocity Bypass, Universal Condensation Safety Governor & Multi-Brand Isolation verified.")
 }

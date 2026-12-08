@@ -66,6 +66,16 @@ final class LedController {
         if ble.isConnected && usesPickedColor { push() }
     }
 
+    /// Updates cached global LED defaults when Multi-Cooler broadcast edits are routed per-cooler.
+    func syncStateFromGlobal(effect: LedEffect? = nil,
+                             breathStyle: BreathStyle? = nil,
+                             hue: Double? = nil) {
+        if let effect { self.effect = effect }
+        if let breathStyle { self.breathStyle = breathStyle }
+        if let hue { self.hue = hue.clamped(to: 0...1) }
+        lastWrittenColor = nil
+    }
+
     // ── Device sync ──────────────────────────────────────────────────────────
 
     /// Clears the remembered written colour so the next write is guaranteed to hit the device.

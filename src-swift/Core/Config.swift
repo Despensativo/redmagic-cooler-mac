@@ -43,6 +43,9 @@ enum Config {
         static let preferredDevice = "PreferredDeviceUUID"
         static let preferredDeviceProfileId = "PreferredDeviceProfileId"
         static let legacyDeviceMigrated = "LegacyPreferredDeviceMigrated"
+        static let multiCoolerEnabled = "MultiCoolerEnabled"       // Bool
+        static let savedMultiDevices  = "SavedMultiDeviceProfiles" // JSON [SavedCoolerRecord]
+        static let coolerConfigs      = "PerCoolerControlConfigs"  // JSON [UUID: CoolerControlConfig]
         static let appMode         = "AppMode"             // AppMode.rawValue
         static let engageC         = "AutopilotEngageTempC" // Double, °C
         static let shutoffC        = "AutopilotShutoffTempC" // Double, °C

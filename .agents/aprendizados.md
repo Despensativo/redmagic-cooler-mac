@@ -178,8 +178,42 @@
   2. `br64MaxCustomGear`, `br64AllowsOverclock` e `coolerNote` ignoram `vinTier == 0` transitório de wake; consultas iniciais do BR64 disparam após o CCCD assentar (`0.30s..0.78s`) com `syncHardwareToActiveMode` diferido para `1.00s`.
   3. Controle `Low-TEC (Anti-gelo)` (`0x05 0x06 0x00 0x00 <00|01>`) exposto no painel Cooling exclusivamente para coolers com `supportsLowTec == true`.
 
+## [AL-COOLER-016] Telemetria Térmica no Apple M5: `AppleSMC` Real (`Te*`/`Tp*`/`Tg*`) vs `IOHID` (`PMU tdie`/`PMU2 tdie`)
+* **Erro:** Em Apple M5, o painel exibia temperaturas ~8–11°C abaixo de monitores nativos como o Burrow para CPU e ~22°C abaixo para GPU (`52.3°C` no nosso app vs `74–78°C` reais na GPU).
+* **Evidência Real (medição simultânea IOHID + `AppleSMC` no Apple M5):**
+  1. `IOHID` `PMU tdie1..14` (`67.6°C`) mapeia exatamente `TPD0..TPDC` (PMU1) e `PMU2 tdie1..10` (`52.3°C`) mapeia `TRD0..TRD9` (PMU2) — ambos são chips de energia, não os núcleos do silício.
+  2. `AppleSMC` (acessível sem `sudo` via `IOConnectCallStructMethod`, `sizeof(SMCKeyData_t) == 80`, offsets `key=0, dataSize=28, dataType=32, result=40, data8=42, data32=44, bytes=48`) expõe os núcleos reais: `Te*` (4 E-cores: `73.4°C`), `Tp*` (14 P-cores: `80.0°C`), `Tg*` (23 GPU cores: `74.4°C`), `Ts00..Ts0R` (SoC, excluindo palm-rest `Ts0P`/`Ts1P`), `TB0T..TB2T` (bateria) e `TH0T`/`TH0x` (SSD).
+  3. Struct Swift nativa para `SMCKeyData_t` pode sofrer padding diferente da ABI C do kernel; usar buffer bruto de `80` bytes com offsets explícitos elimina risco de alinhamento.
+* **Solução Permanente:** `ThermalMonitor.swift` lê `AppleSMC` primeiro com cache persistente de descritores `(key, dataSize, dataType)` (filtragem case-sensitive para não misturar `TPD*`/`TRD*`/`TCMb`/`TVD*`/`Ta*` com `Te*`/`Tp*`/`Tg*`), caindo por categoria para `IOHID` somente se alguma categoria não existir no SMC, e invalidando ambos os caches em `invalidateCache()`.
+
+## [AL-COOLER-017] REDMAGIC 5 Pro (`PA3136`, `FV1B.3.6.8` / `V119`): Protocolo Exato Extraído do APK Oficial CN `头玩` (`V3.4.0.202610301050`) e Proteção da Flash PhyPlus de 8 KB
+* **Erro:** Escritas rápidas em `0x1013` (`150ms` software Pulse / arraste contínuo / `1 Hz` térmico), fan `0x1012 = 100` (`0x64`), assinatura de `0x1016` (`LOGGER`) e polling 2s em `0x1015` causavam travamento do MCU LED em azul fraco ou instabilidade; além disso, testes isolados desconectando o BLE logo após gravar davam o falso diagnóstico de "travado em Arco-Íris", pois o firmware `V119` reverte visualmente para Arco-Íris ao desconectar o BLE (exceto `06` Off).
+* **Evidência Real (descompilação direta de `externDevice-V3.4.0.202610301050_975RELEASE.apk` + validação ao vivo segurando a conexão BLE):**
+  1. **Classes oficiais `Jacket5ManagerV2`, `Jacket5ActivityV3`, `C7389h`, `C7288e0`, `C7291f0`, `Jacket3Processor`:**
+     - `0x1012` (`FAN_MODE`): faixa estrita **`40..80`** (`f35885L0=40`, `f35886M0=80`; acima de `80` loga `"err fan"` e corrige para `80`).
+     - Notificações: assina `0x1015` e `5833ff03`, nunca `0x1016`, zero polling 2s, zero keep-alive, sem `readValue(1013)` pós-escrita.
+     - `0x1018` (`ITC`): `Jacket5ManagerV2` força `[0x00]` mesmo em Auto ON.
+     - `0x1013` (`C7291f0`): `01 00 00 00` Rainbow, `02 00 00 00` Breath Full, **`03 R G B` Breath Single** (validado ao vivo como respiração verde com `03 84 CC 16`), **`04 R G B` Solid / Always On** (validado ao vivo como **vermelho fixo** mantendo BLE conectado com `04 FF 00 00`), **`06 00 00 00` LED Off** (persiste mesmo desconectado).
+     - **Seletor de cor (`C7288e0`):** `ColorSeekBar.onProgressChanged` é vazio — só envia `0x1013` uma vez em `onStopTrackingTouch` (protegendo a flash PhyPlus `OTAF_NVM_ADDR` de 8 KB / GC bloqueante de `226 ms`).
+  2. **Por que a varredura rápida anterior (`220ms`) rejeitou `0x04`:** disparar escritas em `0x1013` a cada `220ms` colidiu com a janela de erase/GC (`112–226 ms`) da flash NOR, e os testes isolados posteriores desconectavam logo após escrever (acionando o reset de desconexão para Arco-Íris).
+* **Solução Permanente (Builds 37–39):**
+  1. `RedMagicDriver.encodeLightPayload` no 5 Pro implementa a tabela oficial completa do `头玩` (`01`, `02`, `03 R G B`, `04 R G B`, `06 00 00 00`); `encodeFanByte`/`decodeFanPercent` mapeia `40..100%` ↔ `40..80`; `0x1016` e polling 2s desativados no 5 Pro.
+  2. `HueSpectrumPickerView` passa `isFinal` (`mouseUp` = `true`) e `applyLedHue` adia a escrita BLE na 5 Pro até `mouseUp` (`RedMagicDriver.shouldDeferHueWriteUntilMouseUp`), mantendo arraste ao vivo no Black Shark 6 Max.
+  3. Mantidas todas as proteções de flash no 5 Pro: zero streaming de LED por software, deduplicação (`lastWrittenLightPayload`, invalidada só em troca de `0x1011`), debounce `0.65s`, deadband térmico (`>= 2.5s` e `Δ >= 32`) e zero `readValue(1013)` automático pós-escrita.
+  4. Em `selectMode(.auto)`, `autopilot.resetStandby(isStandby: true)` só dispara quando nenhum outro cooler já está ativo em `.auto` (Multi-Cooler).
 
 
 
 
 
+
+
+
+## [AL-COOLER-018] Família REDMAGIC Completa (4 Pro / 5 Pro / 6 Pro / 6 Pro+ / 8 Pro): Alinhamento Byte-a-Byte com APK CN `头玩` (`V3.4.0.202610301050`)
+* **Erro:** Antes da Build 40, as correções da 5 Pro não cobriam 4 Pro / 6 Pro / 6 Pro+ / 8 Pro: o driver ainda escrevia `0x01`/`0x08` em `0x1011`, até `100` (`0x64`) em `0x1012`, `[0x00, 0x00, 0x00, 0x00]` para LED Off em `0x1013`, assinava `0x1016` (`LOGGER`, texto ASCII) esperando frames binários `0xAA`, não ligava `0x1017` Overclock nem desativava `0x1018` ITC nos 6 Pro/6 Pro+/8 Pro, e tratava tag `0x04` de `0x1015` (temperatura) como sensor Hall.
+* **Evidência Real (descompilação direta de `externDevice-V3.4.0.202610301050_975RELEASE.apk`):**
+  1. `Jacket4ActivityV3`, `Jacket5ActivityV3`, `Jacket6ProManagerV2`, `Jacket6ProPlusManagerV2`, `Jacket8ProManagerV2`, `Jacket8ProViewModel`: **todos** usam `0x1011` = `0x02` (ON) / `0x03` (OFF) e `0x1012` teto **`80`** (`40..80` contínuo no 4/5 Pro; 9 marchas `[40, 46, 52, 58, 64, 68, 72, 76, 80]` no 6 Pro / 6 Pro+ / 8 Pro).
+  2. `C7291f0` + `C7288e0`: **todos** usam `0x1013` `01/02/03/04/06` (`06 00 00 00` = Off) e commit de cor apenas no `onStopTrackingTouch` (`mouseUp`).
+  3. `Jacket6ProProcessor` / `Jacket8ProProcessor` / `C5379b` / `C5448b`: nenhum assina `0x1016` (`LOGGER`). 6 Pro / 6 Pro+ / 8 Pro usam `0x1017` (`0x01`/`0x00`) para Overclock, `0x1018` (`0x00`) para desativar PID interno, `0x1014`/`0x1015` tag `0x04` para temperatura signed `Int8` (com offset **`-6°C`** no 8 Pro), tag `0x05` `onOutputHasLoad` (`bytes[1] & 0x80 != 0`), e no 8 Pro tag `0x08`/`0x1019`/`0x101C` para **RPM Big-Endian** (`(b[0] << 8) | b[1]`) e tag `0x09`/`0x101A`/`0x101D` para **Watts (`0..50W`)**.
+  4. `DeviceHelperKt`: adiciona `PA1246`, `红魔散热器6pro`, `红魔散热器6` e `红魔散热器5`.
+* **Solução Permanente (Build 40):** `RedMagicDriver`, `CoolerBLEManager` e `DeviceProfile` unificados para toda a família REDMAGIC com cobertura completa em `tests/main.swift`, mantendo Black Shark 6 Max intacto.

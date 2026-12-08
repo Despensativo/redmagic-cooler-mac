@@ -10,24 +10,34 @@ extension AppDelegate {
 
     func refresh() {
         let connected = ble.isConnected
-        let coolerOn = connected && ble.mode.isOn
-        let isManual = (appMode == .manual)
-        // The picker and the cooler panel are alternatives, each taking the
-        // other's place. The picker wins whenever the user asked for it *and*
-        // whenever no cooler has ever been chosen — with nothing saved, a panel
-        // offering "Connect" would be offering a button with no destination.
-        //
-        // An attempt already in flight overrides both: between picking a device
-        // and the link coming up nothing is saved yet, and dropping back to the
-        // picker there would hide the "Connecting…" the user just asked for.
+        // If the individually selected cooler disconnected or dropped back to 1 cooler,
+        // revert target cleanly to `.all`.
+        if case .single(let id) = selectedTarget,
+           ble.connectedCount < 2 || ble.coolerInfo(id: id)?.isConnected != true {
+            selectedTarget = .all
+        }
+
+        let cfg = displayedControlConfig()
+        let focusedCooler: CoolerBLEManager.ConnectedCoolerInfo? = {
+            if case .single(let id) = selectedTarget { return ble.coolerInfo(id: id) }
+            return nil
+        }()
+        let targetCoolerOn: Bool = {
+            guard connected else { return false }
+            if let focusedCooler { return focusedCooler.mode.isOn }
+            return ble.anyCoolerOn
+        }()
+        let isManual = (cfg.appMode == .manual)
         let pickingDevice = !connected && !ble.phase.isBusy
                          && (isSelectingDevice || !ble.hasKnownDevice)
+        let addingDevice = connected && ble.isMultiCoolerEnabled && isAddingDevice
 
         refreshUpdateNotice()
-        refreshControls(isManual: isManual)
-        refreshVisibility(connected: connected, coolerOn: coolerOn, isManual: isManual,
-                          pickingDevice: pickingDevice)
-        refreshSettingsItems(coolerOn: coolerOn, pickingDevice: pickingDevice)
+        refreshControls(cfg: cfg, focusedCooler: focusedCooler, isManual: isManual, addingDevice: addingDevice)
+        refreshVisibility(connected: connected, targetCoolerOn: targetCoolerOn, cfg: cfg,
+                          focusedCooler: focusedCooler, pickingDevice: pickingDevice, addingDevice: addingDevice)
+        refreshSettingsItems(connected: connected, targetCoolerOn: targetCoolerOn,
+                             pickingDevice: pickingDevice, addingDevice: addingDevice)
         refreshStatusItemButton()
         refreshCards(connected: connected)
     }
@@ -89,13 +99,16 @@ extension AppDelegate {
 
     // ── Control values ───────────────────────────────────────────────────────
 
-    private func refreshControls(isManual: Bool) {
-        // An install swaps the running app out from under itself and relaunches
-        // it. Nothing else should be commanding the cooler while that happens,
-        // so every control goes flat until it lands or fails.
+    private func refreshControls(cfg: CoolerControlConfig,
+                                 focusedCooler: CoolerBLEManager.ConnectedCoolerInfo?,
+                                 isManual: Bool,
+                                 addingDevice: Bool) {
         let enabled = !isSwitching && !isInstallingUpdate
 
-        modeSwitch.setMode(appMode)
+        targetBar.configure(coolers: ble.connectedCoolers, selected: selectedTarget)
+        targetBar.setEnabled(enabled)
+
+        modeSwitch.setMode(cfg.appMode)
         modeSwitch.setEnabled(enabled)
 
         autoOptions.configure(currentTier: autopilot.currentTier,
@@ -103,64 +116,74 @@ extension AppDelegate {
                               isSafetyActive: isSafetyGovernorActive)
         autoOptions.setEnabled(enabled)
 
-        // While a switch is in flight the fan write hasn't landed yet, so
-        // re-deriving the step here would briefly snap the thumb to a
-        // neighbouring sub-step. Leave it where the user dropped it and re-sync
-        // once the device has settled.
         if !isSwitching {
-            coolingSlider.setStep(isManual
-                ? CoolingSliderView.step(matching: ble.mode, fanPercent: ble.fanPercent)
-                : 0)
+            if isManual {
+                let liveMode = focusedCooler?.mode ?? ble.mode
+                let liveFan = focusedCooler?.fanPercent ?? ble.fanPercent
+                let stepIdx = (focusedCooler != nil)
+                    ? cfg.manualStep
+                    : CoolingSliderView.step(matching: liveMode, fanPercent: liveFan)
+                coolingSlider.setStep(stepIdx)
+            } else {
+                coolingSlider.setStep(0)
+            }
         }
         coolingSlider.setEnabled(enabled)
 
-        manualTimerRow.setTimeout(manualTimer.timeout)
-        manualTimerRow.setRemaining(manualTimer.remainingText())
+        let activeTimer: ManualTimer = focusedCooler.map { manualTimerForCooler(id: $0.id) } ?? manualTimer
+        manualTimerRow.setTimeout(cfg.manualTimeout)
+        manualTimerRow.setRemaining(activeTimer.remainingText())
         manualTimerRow.setEnabled(enabled)
 
-        lowTecToggle.setState(ble.lowTecEnabled)
+        lowTecToggle.setState(focusedCooler != nil ? focusedCooler?.lowTecEnabled : ble.lowTecEnabled)
         lowTecToggle.setEnabled(enabled)
 
-        // The picker narrates discovery entirely from these two, so it stays
-        // truthful about scans that end without a result — including ones that
-        // never start, because the adapter is off or was never allowed.
-        devicePicker.setState(phase: ble.phase, permission: ble.permission,
-                              actionsEnabled: !isInstallingUpdate)
+        multiCoolerToggle.setOn(ble.isMultiCoolerEnabled)
+        multiCoolerToggle.setEnabled(!isInstallingUpdate)
 
-        effectPicker.setSelected(led.effect)
+        devicePicker.setState(phase: ble.phase,
+                              isScanning: ble.isScanning,
+                              permission: ble.permission,
+                              actionsEnabled: !isInstallingUpdate,
+                              connectedIDs: ble.activePeripheralIDs,
+                              isAddingMode: addingDevice)
+
+        effectPicker.setSelected(cfg.ledEffect)
         effectPicker.setEnabled(enabled)
-        breathToggle.setStyle(led.breathStyle)
+        breathToggle.setStyle(cfg.breathStyle)
         breathToggle.setEnabled(enabled)
-        colorPicker.setHue(led.hue)
+        colorPicker.setHue(cfg.ledHue)
     }
 
     // ── Row visibility ───────────────────────────────────────────────────────
 
-    private func refreshVisibility(connected: Bool, coolerOn: Bool, isManual: Bool,
-                                   pickingDevice: Bool) {
-        // Keeping the picker inside the status menu avoids a separate chooser
-        // window, while every result still requires an explicit click.
-        rows.devicePicker.isHidden = !pickingDevice
-        rows.devicesHeader.isHidden = !pickingDevice
+    private func refreshVisibility(connected: Bool,
+                                   targetCoolerOn: Bool,
+                                   cfg: CoolerControlConfig,
+                                   focusedCooler: CoolerBLEManager.ConnectedCoolerInfo?,
+                                   pickingDevice: Bool,
+                                   addingDevice: Bool) {
+        let showPicker = pickingDevice || addingDevice
+        let showTargetBar = connected && ble.connectedCount >= 2
+        let targetSupportsLowTec = focusedCooler?.supportsLowTec ?? ble.supportsLowTec
+
+        rows.devicePicker.isHidden = !showPicker
+        rows.devicesHeader.isHidden = !showPicker
         rows.coolerPanel.isHidden = pickingDevice
+        rows.targetBar.isHidden = !showTargetBar
 
         rows.coolingHeader.isHidden = !connected
         rows.modeSwitch.isHidden = !connected
-        rows.autoOptions.isHidden = !connected || (appMode != .auto)
-        rows.turboStatus.isHidden = !connected || (appMode != .turbo)
-        rows.coolingSlider.isHidden = !connected || (appMode != .manual)
-        rows.manualTimer.isHidden = !connected || (appMode != .manual)
-        rows.lowTecToggle.isHidden = !connected || !ble.supportsLowTec
-        // The cooler's RGB ring remains active while linked (including Auto Standby),
-        // so LED controls stay available whenever connected.
+        rows.autoOptions.isHidden = !connected || (cfg.appMode != .auto)
+        rows.turboStatus.isHidden = !connected || (cfg.appMode != .turbo)
+        rows.coolingSlider.isHidden = !connected || (cfg.appMode != .manual)
+        rows.manualTimer.isHidden = !connected || (cfg.appMode != .manual)
+        rows.lowTecToggle.isHidden = !connected || !targetSupportsLowTec
         rows.ledHeader.isHidden = !connected
         rows.effect.isHidden = !connected
-        rows.breathToggle.isHidden = !connected || led.effect != .breath
-        rows.color.isHidden = !connected || !led.usesPickedColor
+        rows.breathToggle.isHidden = !connected || cfg.ledEffect != .breath
+        rows.color.isHidden = !connected || !cfg.usesPickedColor
 
-        // Cooling and Light are separate panels now that each has a title of
-        // its own above it. Membership within each follows the active mode and
-        // effect, so recompute both sets of corners.
         applyPanelSegments(to: [
             (modeSwitch, !rows.modeSwitch.isHidden),
             (autoOptions, !rows.autoOptions.isHidden),
@@ -175,13 +198,9 @@ extension AppDelegate {
             (colorPicker, !rows.color.isHidden),
         ])
 
-        // "Turn Off" only while it's running. "Turn Off & Quit" always: it is
-        // the way out of the app, so it can never be the row that isn't there.
-        rows.turnOff.isHidden = !coolerOn
-
-        // "Change Device" duplicates what the open picker already offers, so
-        // it steps aside while the picker is on screen.
-        rows.changeDevice.isHidden = pickingDevice
+        rows.turnOff.isHidden = !targetCoolerOn
+        rows.addCooler.isHidden = !(ble.isMultiCoolerEnabled && connected && !showPicker)
+        rows.changeDevice.isHidden = showPicker
     }
 
     /// Hands each visible row its slice of the section panel — first rounds the
@@ -197,16 +216,21 @@ extension AppDelegate {
         }
     }
 
-    private func refreshSettingsItems(coolerOn: Bool, pickingDevice: Bool) {
-        for row in [turnOffRow, changeDeviceRow, turnOffQuitRow] {
+    private func refreshSettingsItems(connected: Bool, targetCoolerOn: Bool,
+                                      pickingDevice: Bool, addingDevice: Bool) {
+        let showPicker = pickingDevice || addingDevice
+        let showAdd = ble.isMultiCoolerEnabled && connected && !showPicker
+        for row in [turnOffRow, addCoolerRow, changeDeviceRow, turnOffQuitRow] {
             row?.isEnabled = !isInstallingUpdate
         }
 
         // Mirrors the isHidden decisions made for these rows elsewhere in this
         // file, so the panel's corners always land on the rows actually shown.
         applyPanelSegments(to: [
-            (turnOffRow, coolerOn),
-            (changeDeviceRow, !pickingDevice),
+            (turnOffRow, targetCoolerOn),
+            (multiCoolerToggle, true),
+            (addCoolerRow, showAdd),
+            (changeDeviceRow, !showPicker),
             (turnOffQuitRow, true),
         ])
     }
@@ -236,9 +260,14 @@ extension AppDelegate {
         }
         button.contentTintColor = nil
 
-        let status = ble.isConnected
-            ? "\(ble.profile?.modelName ?? "Cooler"): Conectado (\(ble.fanPercent)% fan)"
-            : "Cooler: Desconectado"
+        let status: String
+        if ble.connectedCount >= 2 {
+            status = "\(ble.connectedCount) Coolers Conectados (\(ble.fanPercent)% fan)"
+        } else if ble.isConnected {
+            status = "\(ble.profile?.modelName ?? "Cooler"): Conectado (\(ble.fanPercent)% fan)"
+        } else {
+            status = "Cooler: Desconectado"
+        }
         var toolTipParts = ["Smart Cooler Control", status, "SoC: \(SystemInfo.formatTemp(thermal.dieTemperatureC))"]
         if ble.isConnected, let coolerStats = CoolerPanelView.formatTelemetry(telemetry) {
             toolTipParts.append("Cooler: \(coolerStats)")
@@ -302,13 +331,26 @@ extension AppDelegate {
             statusDetail = nil
         }
 
-        turboStatus.configure(ratedWatts: ble.profile?.ratedWatts, telemetry: telemetry)
+        let focusedCooler: CoolerBLEManager.ConnectedCoolerInfo? = {
+            if case .single(let id) = selectedTarget { return ble.coolerInfo(id: id) }
+            return nil
+        }()
+        let liveTelemetry = focusedCooler?.telemetry ?? ble.primaryTelemetry ?? telemetry
+        let ratedW = focusedCooler?.profile.ratedWatts ?? ble.profile?.ratedWatts
+        turboStatus.configure(ratedWatts: ratedW, telemetry: liveTelemetry)
+
+        let coolerModes: [UUID: AppMode] = Dictionary(uniqueKeysWithValues: ble.connectedCoolers.map {
+            ($0.id, configForCooler(id: $0.id).appMode)
+        })
 
         coolerPanel.update(CoolerPanelView.ViewModel(
             isConnected: connected,
             phase: ble.phase,
             deviceModelName: ble.profile?.modelName,
-            telemetry: telemetry,
+            connectedCoolers: ble.connectedCoolers,
+            coolerAppModes: coolerModes,
+            selectedTarget: selectedTarget,
+            telemetry: liveTelemetry,
             mode: ble.mode,
             fanPercent: ble.fanPercent,
             statusDetail: statusDetail,
@@ -334,7 +376,7 @@ extension AppDelegate {
                                       rearmC: Config.Safety.condensationRearmC)
         }
         if switchMonitor.looksPoweredOff { return .powerSwitchOff }
-        if let vinTier = telemetry?.inputVoltsTier, vinTier > 0, vinTier < 12 {
+        if ble.anyInsufficientPower {
             return .insufficientPower
         }
         if appMode == .turbo {

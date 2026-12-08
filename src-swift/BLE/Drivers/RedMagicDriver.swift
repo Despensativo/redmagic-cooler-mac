@@ -1,58 +1,125 @@
 import Foundation
 import CoreBluetooth
 
-/// Dedicated driver for the REDMAGIC cooler family:
-///  - REDMAGIC Magcooler 4 Pro (27W)
-///  - REDMAGIC Magnetic Cooler 5 Pro (36W)
-///  - REDMAGIC VC Cooler 6 Pro (36W)
-///  - REDMAGIC VC Cooler 6 Pro+ (40W)
-///  - REDMAGIC Cryo Cooler 8 Pro (36W)
+/// Dedicated driver for the REDMAGIC cooler family — aligned byte-for-byte with
+/// official CN Touwan (`cn.nubia.externdevice` V3.4.0.202610301050):
+///  - REDMAGIC Magcooler 4 Pro (27W) — `Jacket4ManagerV2`
+///  - REDMAGIC Magnetic Cooler 5 Pro (36W) — `Jacket5ManagerV2`
+///  - REDMAGIC VC Cooler 6 Pro (36W) — `Jacket6ProManagerV2`
+///  - REDMAGIC VC Cooler 6 Pro+ (40W) — `Jacket6ProPlusManagerV2`
+///  - REDMAGIC Cryo Cooler 8 Pro (36W) — `Jacket8ProManagerV2`
 final class RedMagicDriver: CoolerDriver {
 
     let profile: DeviceProfile
 
     let serviceUUID = CBUUID(string: "d52082ad-e805-9f97-9d4e-1c682d9c9ce6")
 
-    // Full 128-bit CBUUIDs
+    // Full 128-bit CBUUIDs (matching cn.nubia.device.bluetooth.jacket.C5204f)
     let coolingModeUUID = CBUUID(string: "00001011-0000-1000-8000-00805f9b34fb")
     let fanSpeedUUID    = CBUUID(string: "00001012-0000-1000-8000-00805f9b34fb")
     let lightModeUUID   = CBUUID(string: "00001013-0000-1000-8000-00805f9b34fb")
-    let hallUUID        = CBUUID(string: "00001015-0000-1000-8000-00805f9b34fb")
-    let telemetryUUID   = CBUUID(string: "00001016-0000-1000-8000-00805f9b34fb")
+    let tempUUID        = CBUUID(string: "00001014-0000-1000-8000-00805f9b34fb")
+    let statusUUID      = CBUUID(string: "00001015-0000-1000-8000-00805f9b34fb")
+    let overclockUUID   = CBUUID(string: "00001017-0000-1000-8000-00805f9b34fb")
+    let autoTempUUID    = CBUUID(string: "00001018-0000-1000-8000-00805f9b34fb")
+    let fanRpmUUID      = CBUUID(string: "00001019-0000-1000-8000-00805f9b34fb")
+    let fanPowerUUID    = CBUUID(string: "0000101a-0000-1000-8000-00805f9b34fb")
+    let fanRpmAltUUID   = CBUUID(string: "0000101c-0000-1000-8000-00805f9b34fb")
+    let fanPowerAltUUID = CBUUID(string: "0000101d-0000-1000-8000-00805f9b34fb")
 
-    // Both full and short 16-bit CBUUIDs so Set lookup always succeeds
+    /// Official Touwan (`Jacket3Processor`, `Jacket6ProProcessor`, `Jacket8ProProcessor`)
+    /// subscribes ONLY to `0x1015` (STATUS) for runtime telemetry/events — never `0x1016` (LOGGER debug text).
     var notifyingUUIDs: Set<CBUUID> {
-        [
-            hallUUID, telemetryUUID,
-            CBUUID(string: "1015"), CBUUID(string: "1016")
-        ]
+        [statusUUID, CBUUID(string: "1015")]
     }
 
     var writableUUIDs: Set<CBUUID> {
         [
-            coolingModeUUID, fanSpeedUUID, lightModeUUID,
-            CBUUID(string: "1011"), CBUUID(string: "1012"), CBUUID(string: "1013")
+            coolingModeUUID, fanSpeedUUID, lightModeUUID, overclockUUID, autoTempUUID,
+            CBUUID(string: "1011"), CBUUID(string: "1012"), CBUUID(string: "1013"),
+            CBUUID(string: "1017"), CBUUID(string: "1018")
         ]
     }
+
+    /// Official 9-gear table shared by `Jacket6ProManagerV2`, `Jacket6ProPlusManagerV2`, and `Jacket8ProManagerV2`.
+    static let modernGearBytes: [UInt8] = [40, 46, 52, 58, 64, 68, 72, 76, 80]
 
     private var modeChar: CBCharacteristic?
     private var fanChar: CBCharacteristic?
     private var lightChar: CBCharacteristic?
-    private var hallChar: CBCharacteristic?
-    private var telemetryChar: CBCharacteristic?
+    private var tempChar: CBCharacteristic?
+    private var statusChar: CBCharacteristic?
+    private var overclockChar: CBCharacteristic?
+    private var autoTempChar: CBCharacteristic?
+    private var fanRpmChar: CBCharacteristic?
+    private var fanPowerChar: CBCharacteristic?
 
     private var pendingFanWorkItem: DispatchWorkItem?
+    private var pendingOverclockWorkItem: DispatchWorkItem?
+    private var pendingLightWorkItem: DispatchWorkItem?
     private var telemetryPollTimer: Timer?
     private weak var peripheral: CBPeripheral?
+
+    /// Minimum spacing between flash-backed `0x1013` writes across REDMAGIC coolers.
+    /// Rapid writes (e.g. hue slider dragging or software PWM streaming) lock up the 8 KB PhyPlus
+    /// NOR flash / LED MCU until USB-C power-cycle.
+    static let fiveProMinLightWriteInterval: TimeInterval = 0.65
+    static let fiveProThermalMinInterval: TimeInterval = 2.5
+    static let fiveProThermalMinColorDelta: Int = 32
+
+    private var lastWrittenLightPayload: [UInt8]?
+    private var lastLightWriteAt: TimeInterval = 0
 
     private var lastWrittenRawMode: UInt8?
     private var lastWrittenMode: CoolingMode?
     private var lastWrittenFan: UInt8?
+    private var lastWrittenOverclock: Bool?
     private var lastReadFan: UInt8?
     private var lastReportedAttached: Bool?
 
+    // Cached live telemetry fields assembled from 0x1014 / 0x1015 tags / 0x1019-101D (6 Pro / 6 Pro+ / 8 Pro)
+    private var cachedColdC: Int?
+    private var cachedFanRPM: Int?
+    private var cachedWatts: Int?
+
     private var is5Pro: Bool {
         profile.id.contains("5pro") || profile.modelName.contains("5 Pro")
+    }
+
+    private var is8Pro: Bool {
+        Self.is8ProProfile(profile)
+    }
+
+    private var usesNineGearTable: Bool {
+        Self.usesNineGearTable(profile: profile)
+    }
+
+    private var supportsOverclock: Bool {
+        Self.supportsOverclock(profile: profile)
+    }
+
+    private var supportsInternalAutoTemp: Bool {
+        Self.supportsInternalAutoTemp(profile: profile)
+    }
+
+    static func is8ProProfile(_ profile: DeviceProfile) -> Bool {
+        profile.id.contains("8pro") || profile.modelName.contains("8 Pro")
+    }
+
+    static func usesNineGearTable(profile: DeviceProfile) -> Bool {
+        profile.brand == "REDMAGIC" && (profile.id.contains("6pro") || profile.id.contains("8pro"))
+    }
+
+    /// Official Touwan uses `0x1017` (`0x01`/`0x00`) for Overclock/Diablo on 6 Pro / 6 Pro+ / 8 Pro.
+    /// On 5 Pro, `0x1017` is `CHARGER_LESSWIRE` — never write Overclock there!
+    static func supportsOverclock(profile: DeviceProfile) -> Bool {
+        profile.brand == "REDMAGIC" && (profile.id.contains("6pro") || profile.id.contains("8pro"))
+    }
+
+    /// Official Touwan supports autonomous internal PID (`0x1018` ITC) on 6 Pro / 6 Pro+ / 8 Pro.
+    /// Disabling it (`0x00`) on connect prevents the cooler's internal PID from fighting macOS control.
+    static func supportsInternalAutoTemp(profile: DeviceProfile) -> Bool {
+        profile.brand == "REDMAGIC" && (profile.id.contains("6pro") || profile.id.contains("8pro"))
     }
 
     init(profile: DeviceProfile) {
@@ -76,64 +143,147 @@ final class RedMagicDriver: CoolerDriver {
             if str.contains("1011") { modeChar = char }
             if str.contains("1012") { fanChar = char }
             if str.contains("1013") { lightChar = char }
-            if str.contains("1015") { hallChar = char }
-            if str.contains("1016") { telemetryChar = char }
+            if str.contains("1014") { tempChar = char }
+            if str.contains("1015") { statusChar = char }
+            if str.contains("1017") { overclockChar = char }
+            if str.contains("1018") { autoTempChar = char }
+            if str.contains("1019") || (str.contains("101c") && fanRpmChar == nil) { fanRpmChar = char }
+            if str.contains("101a") || (str.contains("101d") && fanPowerChar == nil) { fanPowerChar = char }
         }
 
-        // Seed Hall sensor status from hardware (mode & fan are authoritatively
-        // pushed by AppDelegate.onConnected() so initial reads cannot race writes).
-        if let hallChar {
-            peripheral.readValue(for: hallChar)
+        // Disable autonomous internal PID (0x1018 ITC) on 6 Pro / 6 Pro+ / 8 Pro so
+        // macOS Autopilot/Manual/Turbo has exclusive control without fighting firmware PID.
+        if supportsInternalAutoTemp, let autoTempChar,
+           autoTempChar.properties.contains(.write) || autoTempChar.properties.contains(.writeWithoutResponse) {
+            let wType: CBCharacteristicWriteType = autoTempChar.properties.contains(.write) ? .withResponse : .withoutResponse
+            EventLogger.record("REDMAGIC — disabling internal ITC (0x1018 -> 0x00) for exclusive macOS control")
+            peripheral.writeValue(Data([0x00]), for: autoTempChar, type: wType)
+        }
+
+        // Seed initial hardware status once (mode & fan are authoritatively pushed by AppDelegate.onConnected()).
+        if let statusChar, statusChar.properties.contains(.read) {
+            peripheral.readValue(for: statusChar)
         }
         if let lightChar, lightChar.properties.contains(.read) {
             peripheral.readValue(for: lightChar)
         }
-
-        // Start periodic polling for telemetry & hall sensor (every 2s) to ensure
-        // frames arrive even if firmware notification stream idles
-        startPolling()
+        if profile.hasTelemetryStream {
+            if let tempChar, tempChar.properties.contains(.read) {
+                peripheral.readValue(for: tempChar)
+            }
+            if is8Pro {
+                if let fanRpmChar, fanRpmChar.properties.contains(.read) {
+                    peripheral.readValue(for: fanRpmChar)
+                }
+                if let fanPowerChar, fanPowerChar.properties.contains(.read) {
+                    peripheral.readValue(for: fanPowerChar)
+                }
+            }
+            startPolling()
+        }
     }
 
     private func startPolling() {
         telemetryPollTimer?.invalidate()
-        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
-            guard let self, let peripheral = self.peripheral else { return }
-            // Only poll telemetry if the profile officially provides a telemetry stream
-            if self.profile.hasTelemetryStream, let telemetryChar = self.telemetryChar {
-                peripheral.readValue(for: telemetryChar)
+        // Gentle 3s fallback poll of real telemetry chars (0x1014, and 0x1019/0x101A on 8 Pro)
+        // for models with telemetry streams. Never touches 0x1016 (LOGGER) or 5 Pro/4 Pro.
+        let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
+            guard let self, let peripheral = self.peripheral, self.profile.hasTelemetryStream else { return }
+            if let tempChar = self.tempChar, tempChar.properties.contains(.read) {
+                peripheral.readValue(for: tempChar)
             }
-            if let hallChar = self.hallChar {
-                peripheral.readValue(for: hallChar)
+            if self.is8Pro {
+                if let fanRpmChar = self.fanRpmChar, fanRpmChar.properties.contains(.read) {
+                    peripheral.readValue(for: fanRpmChar)
+                }
+                if let fanPowerChar = self.fanPowerChar, fanPowerChar.properties.contains(.read) {
+                    peripheral.readValue(for: fanPowerChar)
+                }
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         telemetryPollTimer = timer
     }
 
+    /// Maps logical fan percentage (`0` or `40..100%`) to the hardware byte written on `0x1012`.
+    /// Verified across the entire REDMAGIC lineup in official CN Touwan (`V3.4.0.202610301050`):
+    ///  - 4 Pro & 5 Pro (`Jacket4ActivityV3`, `Jacket5ActivityV3`): continuous `40..80` (`0x28..0x50`).
+    ///  - 6 Pro, 6 Pro+ & 8 Pro (`Jacket6ProManagerV2`, `Jacket6ProPlusManagerV2`, `Jacket8ProManagerV2`):
+    ///    9-gear discrete table `[40, 46, 52, 58, 64, 68, 72, 76, 80]` (max `80`, never `100`).
+    static func encodeFanByte(percent: UInt8, profile: DeviceProfile) -> UInt8 {
+        let clamped = min(percent, 100)
+        if clamped == 0 { return 0 }
+        if clamped <= 40 { return 40 }
+        if usesNineGearTable(profile: profile) {
+            let idx = min(max(((Int(clamped) - 40) * (modernGearBytes.count - 1) + 30) / 60, 0),
+                          modernGearBytes.count - 1)
+            return modernGearBytes[idx]
+        }
+        let raw = 40 + ((Int(clamped) - 40) * 40 + 30) / 60
+        return UInt8(min(max(raw, 40), 80))
+    }
+
+    /// Backwards-compatible helper mapping `0` or `40..100%` to `40..80` (`0x28..0x50`).
+    static func encodeFanByte(percent: UInt8, is5Pro: Bool) -> UInt8 {
+        let clamped = min(percent, 100)
+        if clamped == 0 { return 0 }
+        if clamped <= 40 { return 40 }
+        let raw = 40 + ((Int(clamped) - 40) * 40 + 30) / 60
+        return UInt8(min(max(raw, 40), 80))
+    }
+
+    /// Maps hardware `0x1012` readback (`40..80`) back to logical UI fan percentage (`0` or `40..100%`).
+    static func decodeFanPercent(raw: UInt8, is5Pro: Bool = true) -> UInt8 {
+        if raw == 0 { return 0 }
+        if raw <= 40 { return 40 }
+        if raw >= 80 { return 100 }
+        let pct = 40 + ((Int(raw) - 40) * 60 + 20) / 40
+        return UInt8(min(max(pct, 40), 100))
+    }
+
+    /// Decodes `0x1014` or `0x1015` tag `0x04` cold-plate temperature byte (signed `Int8`).
+    /// On REDMAGIC 8 Pro (`C5448b.java:613,644`), official Touwan applies a `-6°C` display offset.
+    static func decodeTemperatureC(rawByte: UInt8, profile: DeviceProfile) -> Int {
+        let signed = Int(Int8(bitPattern: rawByte))
+        return is8ProProfile(profile) ? (signed - 6) : signed
+    }
+
+    /// Decodes REDMAGIC 8 Pro Big-Endian 2-byte RPM (`C5448b.java:798`: `(b[0] << 8) | b[1]`).
+    static func decode8ProFanRPM(_ bytes: [UInt8]) -> Int? {
+        guard bytes.count >= 2 else { return nil }
+        return (Int(bytes[0]) << 8) | Int(bytes[1])
+    }
+
+    /// Decodes REDMAGIC 8 Pro 1-byte live power in Watts (`C5448b.java:700`: valid `0...50`).
+    static func decode8ProWatts(_ rawByte: UInt8) -> Int? {
+        let watts = Int(rawByte)
+        return (0...50).contains(watts) ? watts : nil
+    }
+
     func apply(mode: CoolingMode, fanPercent: UInt8, peripheral: CBPeripheral) {
         let targetSpeed = mode.isOn ? min(fanPercent, 100) : 0
+        let rawFanByte = Self.encodeFanByte(percent: targetSpeed, profile: profile)
 
-        let rawByte: UInt8
-        if mode == .off {
-            rawByte = 0x03
-        } else if is5Pro {
-            // REDMAGIC Cooler 5 Pro binary power switch:
-            // 0x02 = ON, 0x03 = OFF. Values like 0x01/0x08 cause firmware rejection and shutdown!
-            rawByte = 0x02
-        } else {
-            rawByte = mode.rawValue
-        }
+        // Official CN Touwan (`Jacket3ManagerV2`, `Jacket6ProActivityV3`, `Jacket8ProViewModel`):
+        // ALL modern REDMAGIC coolers (4 Pro / 5 Pro / 6 Pro / 6 Pro+ / 8 Pro) use binary
+        // power switch on 0x1011: 0x02 = ON, 0x03 = OFF. Never write 0x01 or 0x08!
+        let rawByte: UInt8 = mode.isOn ? 0x02 : 0x03
+        let targetOverclock: Bool? = supportsOverclock ? (mode == .max && targetSpeed >= 95) : nil
 
         let modeByteChanged = (rawByte != lastWrittenRawMode)
         let fanChanged = (targetSpeed != lastWrittenFan)
+        let overclockChanged = (targetOverclock != nil && targetOverclock != lastWrittenOverclock)
 
-        // Skip redundant writes if the hardware is already confirmed at this exact mode and fan speed.
-        // Prevents motor driver PWM resets and fan hiccups during periodic heartbeats.
-        guard modeByteChanged || fanChanged else { return }
+        // Skip redundant writes if the hardware is already confirmed at this exact mode, fan, and overclock.
+        guard modeByteChanged || fanChanged || overclockChanged else { return }
 
         pendingFanWorkItem?.cancel()
+        pendingOverclockWorkItem?.cancel()
 
         if modeByteChanged {
+            // Mode transitions on 0x1011 reset the cooler's LED MCU; allow the next
+            // scheduled LED reassertion to re-write the active color once.
+            lastWrittenLightPayload = nil
             if let modeChar {
                 lastWrittenRawMode = rawByte
                 lastWrittenMode = mode
@@ -147,125 +297,286 @@ final class RedMagicDriver: CoolerDriver {
         }
 
         // Deferred fan speed write (cooler firmware requires ~200ms spacing after mode change)
-        let delay = modeByteChanged ? Config.BLE.fanWriteDelay : 0.0
-        let work = DispatchWorkItem { [weak self, weak peripheral] in
-            guard let self, let peripheral, let fanChar = self.fanChar else {
-                EventLogger.record("REDMAGIC — apply error: fanChar is nil")
-                return
+        let fanDelay = modeByteChanged ? Config.BLE.fanWriteDelay : 0.0
+        if modeByteChanged || fanChanged {
+            let work = DispatchWorkItem { [weak self, weak peripheral] in
+                guard let self, let peripheral, let fanChar = self.fanChar else {
+                    EventLogger.record("REDMAGIC — apply error: fanChar is nil")
+                    return
+                }
+                self.lastWrittenFan = targetSpeed
+                EventLogger.record("REDMAGIC — writing fan \(targetSpeed)% (raw \(rawFanByte)) to 1012")
+                peripheral.writeValue(Data([rawFanByte]), for: fanChar, type: .withResponse)
             }
-            self.lastWrittenFan = targetSpeed
-            EventLogger.record("REDMAGIC — writing fan \(targetSpeed)% to 1012")
-            peripheral.writeValue(Data([targetSpeed]), for: fanChar, type: .withResponse)
+            pendingFanWorkItem = work
+            if fanDelay > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + fanDelay, execute: work)
+            } else {
+                work.perform()
+            }
         }
-        pendingFanWorkItem = work
-        if delay > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-        } else {
-            work.perform()
+
+        // Overclock / Diablo toggle on 0x1017 (6 Pro / 6 Pro+ / 8 Pro only; never 5 Pro)
+        if overclockChanged, let desiredOverclock = targetOverclock, let overclockChar {
+            let ocDelay = fanDelay + ((modeByteChanged || fanChanged) ? 0.16 : 0.0)
+            let ocWork = DispatchWorkItem { [weak self, weak peripheral] in
+                guard let self, let peripheral else { return }
+                self.lastWrittenOverclock = desiredOverclock
+                let byte: UInt8 = desiredOverclock ? 0x01 : 0x00
+                EventLogger.record("REDMAGIC — writing overclock \(desiredOverclock ? "ON" : "OFF") (0x\(String(format: "%02X", byte))) to 1017")
+                let wType: CBCharacteristicWriteType = overclockChar.properties.contains(.write) ? .withResponse : .withoutResponse
+                peripheral.writeValue(Data([byte]), for: overclockChar, type: wType)
+            }
+            pendingOverclockWorkItem = ocWork
+            if ocDelay > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + ocDelay, execute: ocWork)
+            } else {
+                ocWork.perform()
+            }
         }
     }
 
-    static func encodeLightPayload(effect: UInt8, color: RGB, is5Pro: Bool) -> [UInt8] {
-        if effect == LedEffect.DeviceEffect.off.rawValue {
-            // Official Nubia/Goper protocol defines effects 0x01..0x04 and turns LEDs off via steady black [0x04, 0, 0, 0] on 5 Pro.
-            return [is5Pro ? LedEffect.DeviceEffect.steady.rawValue : 0x00, 0x00, 0x00, 0x00]
-        }
-        // Standard [effect, R, G, B] across all REDMAGIC generations (4 Pro / 5 Pro / 6 Pro / 8 Pro).
-        return [effect, color.r, color.g, color.b]
+    /// Official CN Touwan (`C7288e0.java`) leaves `ColorSeekBar.onProgressChanged` empty and
+    /// commits `0x1013` once on touch release (`onStopTrackingTouch`) across ALL REDMAGIC models
+    /// (4 Pro / 5 Pro / 6 Pro / 6 Pro+ / 8 Pro) so dragging never hammers NOR flash / LED MCU.
+    static func shouldDeferHueWriteUntilMouseUp(profile: DeviceProfile) -> Bool {
+        profile.brand == "REDMAGIC"
     }
 
-    func setLight(effect: UInt8, color: RGB, peripheral: CBPeripheral) {
-        guard let lightChar else { return }
-        let payload = Self.encodeLightPayload(effect: effect, color: color, is5Pro: is5Pro)
+    static func encodeLightPayload(effect: UInt8, color: RGB, is5Pro: Bool = true) -> [UInt8] {
+        // Verified directly from official CN Touwan APK (V3.4.0.202610301050, C7291f0.java — shared
+        // across Jacket4, Jacket5, Jacket6, Jacket6Pro, Jacket6ProPlus, and Jacket8Pro) and
+        // live hardware validation on REDMAGIC 5 Pro (PA3136, FW FV1B.3.6.8 / V119):
+        //   0x01 00 00 00 = Rainbow (light_colorful)
+        //   0x02 00 00 00 = Colorful Breath (light_breathe full)
+        //   0x03 R  G  B  = Monochrome Breath (light_breathe single)
+        //   0x04 R  G  B  = Solid / Always On (light_all_on)
+        //   0x06 00 00 00 = LED Off (0x00 is rejected across modern REDMAGIC firmwares)
+        switch effect {
+        case LedEffect.DeviceEffect.off.rawValue:
+            return [0x06, 0x00, 0x00, 0x00]
+        case LedEffect.DeviceEffect.rainbow.rawValue:
+            return [0x01, 0x00, 0x00, 0x00]
+        case LedEffect.DeviceEffect.colorfulBreath.rawValue:
+            return [0x02, 0x00, 0x00, 0x00]
+        case LedEffect.DeviceEffect.monochromeBreath.rawValue:
+            return [0x03, color.r, color.g, color.b]
+        case LedEffect.DeviceEffect.steady.rawValue:
+            return [0x04, color.r, color.g, color.b]
+        default:
+            return [0x04, color.r, color.g, color.b]
+        }
+    }
+
+    /// Filters out sub-degree thermal jitter across REDMAGIC coolers so flash-backed `0x1013`
+    /// is never hammered at 1 Hz during steady load, while still tracking real color zones
+    /// (Blue -> Cyan -> Green -> Yellow -> Orange -> Red) and snapping immediately to endpoints.
+    static func shouldSkipFiveProThermalUpdate(previous: RGB?, next: RGB, elapsed: TimeInterval) -> Bool {
+        guard let previous else { return false }
+        if previous == next { return true }
+        let isEndpoint = (next == RGB(r: 0, g: 100, b: 255)) || (next == RGB(r: 255, g: 0, b: 0))
+        if isEndpoint && elapsed >= fiveProMinLightWriteInterval {
+            return false
+        }
+        if elapsed < fiveProThermalMinInterval {
+            return true
+        }
+        let maxDelta = max(
+            abs(Int(next.r) - Int(previous.r)),
+            max(abs(Int(next.g) - Int(previous.g)), abs(Int(next.b) - Int(previous.b)))
+        )
+        return maxDelta < fiveProThermalMinColorDelta
+    }
+
+    private func commitLightWrite(_ payload: [UInt8],
+                                  effect: UInt8,
+                                  color: RGB,
+                                  lightChar: CBCharacteristic,
+                                  peripheral: CBPeripheral) {
+        if payload == lastWrittenLightPayload {
+            return
+        }
+        lastWrittenLightPayload = payload
+        lastLightWriteAt = Date().timeIntervalSince1970
         let hexStr = payload.map { String(format: "%02X", $0) }.joined(separator: " ")
         EventLogger.record("REDMAGIC — setLight effect \(effect), RGB(\(color.r),\(color.g),\(color.b)) -> bytes: [\(hexStr)]")
         let writeType: CBCharacteristicWriteType = lightChar.properties.contains(.write) ? .withResponse : .withoutResponse
         peripheral.writeValue(Data(payload), for: lightChar, type: writeType)
-        if writeType == .withoutResponse && lightChar.properties.contains(.read) {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak peripheral, weak lightChar] in
-                guard let peripheral, let lightChar else { return }
-                peripheral.readValue(for: lightChar)
-            }
+    }
+
+    func setLight(effect: UInt8, color: RGB, peripheral: CBPeripheral) {
+        guard let lightChar else { return }
+
+        let payload = Self.encodeLightPayload(effect: effect, color: color, is5Pro: is5Pro)
+
+        // Skip redundant identical writes (e.g. 30s heartbeat or fan-only adjustments)
+        // and coalesce rapid bursts across all REDMAGIC models to protect flash-backed 0x1013.
+        if pendingLightWorkItem == nil && payload == lastWrittenLightPayload {
+            return
         }
+
+        pendingLightWorkItem?.cancel()
+        pendingLightWorkItem = nil
+
+        let now = Date().timeIntervalSince1970
+        let elapsed = now - lastLightWriteAt
+        if elapsed >= Self.fiveProMinLightWriteInterval {
+            commitLightWrite(payload, effect: effect, color: color, lightChar: lightChar, peripheral: peripheral)
+        } else {
+            let wait = Self.fiveProMinLightWriteInterval - elapsed
+            let work = DispatchWorkItem { [weak self, weak peripheral, weak lightChar] in
+                guard let self, let peripheral, let lightChar else { return }
+                self.pendingLightWorkItem = nil
+                self.commitLightWrite(payload, effect: effect, color: color, lightChar: lightChar, peripheral: peripheral)
+            }
+            pendingLightWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+        }
+    }
+
+    private func makeTelemetrySnapshot() -> CoolerTelemetry? {
+        guard cachedColdC != nil || cachedFanRPM != nil || cachedWatts != nil else { return nil }
+        return CoolerTelemetry(
+            coldC: cachedColdC ?? 0,
+            hotC: 0,
+            ambientC: 0,
+            fanRPM: cachedFanRPM,
+            watts: cachedWatts
+        )
     }
 
     func handleCharacteristicUpdate(characteristic: CBCharacteristic, peripheral: CBPeripheral) -> DriverUpdate {
         guard let data = characteristic.value, !data.isEmpty else { return .none }
 
         let uuidStr = characteristic.uuid.uuidString.lowercased()
+        let bytes = [UInt8](data)
 
-        // 1. Telemetry notification (0x1016)
-        if uuidStr.contains("1016") {
-            let hexStr = data.map { String(format: "%02X", $0) }.joined(separator: " ")
-            EventLogger.record("REDMAGIC — telemetry raw [\(data.count)B]: \(hexStr)")
-
-            // Ignore unpopulated / all-zero dummy BLE frames
-            guard data.count >= 8, !data.allSatisfy({ $0 == 0 }) else {
-                return .none
-            }
-
-            // Valid telemetry frames must begin with 0xAA
-            guard data[0] == 0xAA else {
-                return .none
-            }
-
-            let coldC = Int(Int8(bitPattern: data[2]))
-            let hotC = Int(Int8(bitPattern: data[3]))
-            let ambientC = Int(Int8(bitPattern: data[7]))
-            let rpm = data.count >= 15 ? Int(data[13]) | (Int(data[14]) << 8) : nil
-
-            let telemetry = CoolerTelemetry(
-                coldC: coldC,
-                hotC: hotC,
-                ambientC: ambientC,
-                fanRPM: rpm
-            )
-            return .telemetry(telemetry)
-        }
-
-        // 2. Cooling Mode readback (0x1011)
+        // 1. Cooling Mode readback (0x1011)
         if uuidStr.contains("1011") {
-            let raw = data[0]
+            let raw = bytes[0]
             EventLogger.record("REDMAGIC — mode readback on 1011: 0x\(String(format: "%02X", raw))")
             if raw == 0x03 {
                 return .mode(.off)
-            } else if is5Pro {
-                // On 5 Pro, 0x02 is a binary ON switch — preserve the logical tier we commanded
-                // rather than clobbering .low (Tier 1) or .max (Tier 4 / Turbo) into .medium.
-                if let lastWrittenMode, lastWrittenMode.isOn {
-                    return .mode(lastWrittenMode)
-                }
-                let fan = lastReadFan ?? lastWrittenFan ?? 60
-                let inferred: CoolingMode = (fan >= 85) ? .max : (fan >= 65 ? .medium : .low)
-                return .mode(inferred)
-            } else {
-                return .mode(CoolingMode(rawValue: raw))
             }
+            // Binary ON (0x02) — preserve logical tier commanded rather than clobbering .low/.max.
+            if let lastWrittenMode, lastWrittenMode.isOn {
+                return .mode(lastWrittenMode)
+            }
+            let fan = lastReadFan ?? lastWrittenFan ?? 60
+            let inferred: CoolingMode = (fan >= 85) ? .max : (fan >= 65 ? .medium : .low)
+            return .mode(inferred)
         }
 
-        // 3. Fan speed readback (0x1012)
+        // 2. Fan speed readback (0x1012)
         if uuidStr.contains("1012") {
-            lastReadFan = data[0]
-            EventLogger.record("REDMAGIC — fan readback on 1012: \(data[0])%")
-            return .fan(data[0])
-        }
-
-        // 4. Hall sensor notification (0x1015)
-        if uuidStr.contains("1015") {
-            // On Cooler 5 Pro, 0x05 indicates normal active operation; bringing a magnet triggers 0x04 / cutoff
-            let attached = is5Pro ? (data[0] == 0x05) : (data[0] == 0x04)
-            if lastReportedAttached != attached {
-                lastReportedAttached = attached
-                let hex = data.map { String(format: "%02X", $0) }.joined(separator: " ")
-                EventLogger.record("REDMAGIC — hall sensor status changed: attached=\(attached) (raw: \(hex))")
+            let raw = bytes[0]
+            let decoded: UInt8
+            if let lastWrittenFan, Self.encodeFanByte(percent: lastWrittenFan, profile: profile) == raw {
+                decoded = lastWrittenFan
+            } else {
+                decoded = Self.decodeFanPercent(raw: raw, is5Pro: is5Pro)
             }
-            return .mountAttached(attached)
+            lastReadFan = decoded
+            EventLogger.record("REDMAGIC — fan readback on 1012: \(decoded)% (raw \(raw))")
+            return .fan(decoded)
         }
 
-        // 5. Light effect readback (0x1013)
+        // 3. Cold-plate temperature readback (0x1014)
+        if uuidStr.contains("1014") {
+            let tempC = Self.decodeTemperatureC(rawByte: bytes[0], profile: profile)
+            cachedColdC = tempC
+            EventLogger.record("REDMAGIC — temp readback on 1014: \(tempC)°C (raw 0x\(String(format: "%02X", bytes[0])))")
+            if let snap = makeTelemetrySnapshot() {
+                return .telemetry(snap)
+            }
+            return .none
+        }
+
+        // 4. Tagged status / telemetry stream (0x1015 — C5312d / C5379b / C5448b)
+        if uuidStr.contains("1015") {
+            let tag = bytes[0]
+            switch tag {
+            case 0x02 where bytes.count >= 2:
+                let decoded = Self.decodeFanPercent(raw: bytes[1], is5Pro: is5Pro)
+                lastReadFan = decoded
+                return .fan(decoded)
+
+            case 0x04 where bytes.count >= 2 && !is5Pro:
+                // Official tagged temperature notification on 4 Pro / 6 Pro / 6 Pro+ / 8 Pro
+                cachedColdC = Self.decodeTemperatureC(rawByte: bytes[1], profile: profile)
+                if let snap = makeTelemetrySnapshot() {
+                    return .telemetry(snap)
+                }
+                return .none
+
+            case 0x08 where bytes.count >= 3 && is8Pro:
+                // Official 8 Pro Big-Endian RPM notification
+                if let rpm = Self.decode8ProFanRPM(Array(bytes[1..<3])) {
+                    cachedFanRPM = rpm
+                    if let snap = makeTelemetrySnapshot() {
+                        return .telemetry(snap)
+                    }
+                }
+                return .none
+
+            case 0x09 where bytes.count >= 2 && is8Pro:
+                // Official 8 Pro live power notification (0..50 W)
+                if let watts = Self.decode8ProWatts(bytes[1]) {
+                    cachedWatts = watts
+                    if let snap = makeTelemetrySnapshot() {
+                        return .telemetry(snap)
+                    }
+                }
+                return .none
+
+            case 0x05, 0x04:
+                // On 5 Pro: 0x05 indicates normal active operation; 1-byte 0x04 indicates magnet cutoff.
+                // On 6 Pro / 6 Pro+ / 8 Pro: tag 0x05 is `onOutputHasLoad` (value byte 0x80/0x81 = load present, 0x00/0x01 = no load).
+                let attached: Bool
+                if is5Pro {
+                    attached = (tag == 0x05)
+                } else if tag == 0x05 && bytes.count >= 2 {
+                    // Jacket6ProManagerV2.onOutputHasLoad: 0x80/0x81 (-128/-127) = true, 0x00/0x01 = false
+                    attached = (bytes[1] & 0x80) != 0
+                } else {
+                    return .none
+                }
+                if lastReportedAttached != attached {
+                    lastReportedAttached = attached
+                    let hex = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+                    EventLogger.record("REDMAGIC — hall/load status changed: attached=\(attached) (raw: \(hex))")
+                }
+                return .mountAttached(attached)
+
+            default:
+                return .none
+            }
+        }
+
+        // 5. 8 Pro direct Fan RPM characteristic (0x1019 / 0x101C)
+        if (uuidStr.contains("1019") || uuidStr.contains("101c")), is8Pro,
+           let rpm = Self.decode8ProFanRPM(bytes) {
+            cachedFanRPM = rpm
+            if let snap = makeTelemetrySnapshot() {
+                return .telemetry(snap)
+            }
+            return .none
+        }
+
+        // 6. 8 Pro direct Power Watts characteristic (0x101A / 0x101D)
+        if (uuidStr.contains("101a") || uuidStr.contains("101d")), is8Pro,
+           let watts = Self.decode8ProWatts(bytes[0]) {
+            cachedWatts = watts
+            if let snap = makeTelemetrySnapshot() {
+                return .telemetry(snap)
+            }
+            return .none
+        }
+
+        // 7. Light effect readback (0x1013)
         if uuidStr.contains("1013") {
-            let hexStr = data.map { String(format: "%02X", $0) }.joined(separator: " ")
-            EventLogger.record("REDMAGIC — light readback on 1013 [\(data.count)B]: \(hexStr)")
+            let hexStr = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+            EventLogger.record("REDMAGIC — light readback on 1013 [\(bytes.count)B]: \(hexStr)")
         }
 
         return .none
@@ -276,16 +587,30 @@ final class RedMagicDriver: CoolerDriver {
         telemetryPollTimer = nil
         pendingFanWorkItem?.cancel()
         pendingFanWorkItem = nil
+        pendingOverclockWorkItem?.cancel()
+        pendingOverclockWorkItem = nil
+        pendingLightWorkItem?.cancel()
+        pendingLightWorkItem = nil
+        lastWrittenLightPayload = nil
+        lastLightWriteAt = 0
         lastWrittenRawMode = nil
         lastWrittenMode = nil
         lastWrittenFan = nil
+        lastWrittenOverclock = nil
         lastReadFan = nil
         lastReportedAttached = nil
+        cachedColdC = nil
+        cachedFanRPM = nil
+        cachedWatts = nil
         modeChar = nil
         fanChar = nil
         lightChar = nil
-        hallChar = nil
-        telemetryChar = nil
+        tempChar = nil
+        statusChar = nil
+        overclockChar = nil
+        autoTempChar = nil
+        fanRpmChar = nil
+        fanPowerChar = nil
         peripheral = nil
     }
 }

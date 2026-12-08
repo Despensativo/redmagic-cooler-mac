@@ -9,6 +9,7 @@ struct MenuRows {
     let updateBanner: NSMenuItem
     let skipUpdate: NSMenuItem
     let coolerPanel: NSMenuItem
+    let targetBar: NSMenuItem
     let devicesHeader: NSMenuItem
     let devicePicker: NSMenuItem
     let coolingHeader: NSMenuItem
@@ -23,6 +24,8 @@ struct MenuRows {
     let breathToggle: NSMenuItem
     let color: NSMenuItem
     let turnOff: NSMenuItem
+    let multiCoolerToggle: NSMenuItem
+    let addCooler: NSMenuItem
     let changeDevice: NSMenuItem
 }
 
@@ -65,8 +68,16 @@ extension AppDelegate: NSMenuDelegate {
         // below it.
         coolerPanel = CoolerPanelView(width: width)
         coolerPanel.onConnect = { [weak self] in self?.connectDevice() }
+        coolerPanel.onSelectCooler = { [weak self] in self?.selectControlTarget(.single($0)) }
+        coolerPanel.onRemoveCooler = { [weak self] in self?.removeCooler(id: $0) }
         let coolerPanelItem = wrap(coolerPanel)
         menu.addItem(coolerPanelItem)
+
+        targetBar = CoolerTargetBarView(width: width)
+        targetBar.onSelect = { [weak self] in self?.selectControlTarget($0) }
+        let targetBarItem = wrap(targetBar)
+        targetBarItem.isHidden = true
+        menu.addItem(targetBarItem)
 
         // Section titles are rows of their own, sitting above the panel they
         // name rather than inside it — the arrangement Settings already used,
@@ -78,6 +89,7 @@ extension AppDelegate: NSMenuDelegate {
         devicePicker = DevicePickerView(width: width)
         devicePicker.onSelect = { [weak self] in self?.selectDiscoveredDevice($0) }
         devicePicker.onScan = { [weak self] in self?.scanAgainForDevices() }
+        devicePicker.onCancel = { [weak self] in self?.cancelAddCooler() }
         devicePicker.onOpenGuide = { [weak self] in self?.openAddingDevicesGuide() }
         devicePicker.onRequestPermission = { [weak self] in self?.requestBluetoothAccess() }
         devicePicker.onOpenBluetoothSettings = {
@@ -151,7 +163,7 @@ extension AppDelegate: NSMenuDelegate {
         menu.addItem(breathToggleItem)
 
         colorPicker = HueSpectrumPickerView(width: width)
-        colorPicker.onSelect = { [weak self] in self?.applyLedHue($0) }
+        colorPicker.onSelect = { [weak self] hue, isFinal in self?.applyLedHue(hue, isFinal: isFinal) }
         let colorItem = wrap(colorPicker)
         menu.addItem(colorItem)
 
@@ -166,6 +178,17 @@ extension AppDelegate: NSMenuDelegate {
         }
         let turnOff = wrap(turnOffRow)
         menu.addItem(turnOff)
+
+        multiCoolerToggle = MultiCoolerToggleView(width: width)
+        multiCoolerToggle.onToggle = { [weak self] in self?.setMultiCooler($0) }
+        let multiCoolerItem = wrap(multiCoolerToggle)
+        menu.addItem(multiCoolerItem)
+
+        addCoolerRow = MenuActionRow(width: width, title: "Add Cooler…", symbol: "plus.circle")
+        addCoolerRow.onClick = { [weak self] in self?.addCooler() }
+        let addCooler = wrap(addCoolerRow)
+        addCooler.isHidden = true
+        menu.addItem(addCooler)
 
         // Unlike its neighbours this row leaves the menu open, because
         // everything it does — the inline picker, the scan progress — is
@@ -190,6 +213,7 @@ extension AppDelegate: NSMenuDelegate {
         rows = MenuRows(updateBanner: updateBannerItem,
                         skipUpdate: skipUpdate,
                         coolerPanel: coolerPanelItem,
+                        targetBar: targetBarItem,
                         devicesHeader: devicesHeader,
                         devicePicker: devicePickerItem,
                         coolingHeader: coolingHeader,
@@ -204,6 +228,8 @@ extension AppDelegate: NSMenuDelegate {
                         breathToggle: breathToggleItem,
                         color: colorItem,
                         turnOff: turnOff,
+                        multiCoolerToggle: multiCoolerItem,
+                        addCooler: addCooler,
                         changeDevice: changeDevice)
 
         statusItem.menu = menu
