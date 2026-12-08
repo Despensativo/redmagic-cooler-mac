@@ -142,3 +142,77 @@ final class BreathStyleToggleView: SegmentedRowView {
         onSelect?(control.selectedSegment == 0 ? .colorful : .monochrome)
     }
 }
+
+/// Compact hardware Low-TEC (anti-freeze) toggle for coolers that support it (e.g. Black Shark 6 Max).
+final class LowTecToggleView: PanelRowView {
+
+    var onToggle: ((Bool) -> Void)?
+
+    static let height: CGFloat = 40
+
+    private let titleLabel = NSTextField(labelWithString: "Low-TEC (Anti-gelo)")
+    private let subtitleLabel = NSTextField(labelWithString: "Proteção interna de baixa temp.")
+    private let control: NSSegmentedControl
+
+    init(width: CGFloat) {
+        control = NSSegmentedControl(labels: ["Off", "On"],
+                                     trackingMode: .selectOne,
+                                     target: nil, action: nil)
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: Self.height))
+        autoresizingMask = .width
+
+        let hPad = UIStyle.panelContentX
+        let segWidth: CGFloat = 86
+        let textWidth = max(width - hPad * 2 - segWidth - 10, 60)
+
+        titleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.frame = NSRect(x: hPad, y: 7, width: textWidth, height: 14)
+        addSubview(titleLabel)
+
+        subtitleLabel.font = NSFont.systemFont(ofSize: 9.5, weight: .regular)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.frame = NSRect(x: hPad, y: 22, width: textWidth, height: 12)
+        addSubview(subtitleLabel)
+
+        control.segmentStyle = .automatic
+        control.segmentDistribution = .fillEqually
+        control.selectedSegment = -1
+        control.target = self
+        control.action = #selector(segmentChanged)
+        control.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        control.frame = NSRect(x: width - hPad - segWidth, y: (Self.height - 24) / 2,
+                               width: segWidth, height: 24)
+        control.autoresizingMask = .minXMargin
+        addSubview(control)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var isFlipped: Bool { true }
+
+    func setState(_ enabled: Bool?) {
+        switch enabled {
+        case .some(false): control.selectedSegment = 0
+        case .some(true):  control.selectedSegment = 1
+        case .none:        control.selectedSegment = -1
+        }
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        control.isEnabled = enabled
+        alphaValue = enabled ? 1.0 : 0.6
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let pad = UIStyle.panelContentX
+        NSColor.separatorColor.withAlphaComponent(0.14).setFill()
+        NSRect(x: pad, y: 0, width: bounds.width - pad * 2, height: 1).fill()
+    }
+
+    @objc private func segmentChanged() {
+        onToggle?(control.selectedSegment == 1)
+    }
+}

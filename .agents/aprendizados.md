@@ -110,13 +110,13 @@
   2. Adicionado `standbyWakeDwellSeconds = 4.0s` no gatilho Standby -> Tier 1: temperaturas de 50°C–59.9°C devem se sustentar por 4 segundos antes de ligar o hardware. Cargas quentes urgentes ($\ge 60^\circ\text{C}$ ou `thermalState >= .serious`) continuam ativando imediatamente (0s dwell).
   3. Desacoplamento temporal estrito do LED: supressão de `updateAutoColor` em `tick()` enquanto `pendingLedWorkItem != nil`, atraso de re-afirmação aumentado para `0.45s` (após os `0.20s` do PWM de ventoinha) com limpeza de `pendingLedWorkItem = nil` na conclusão, e leitura/log de retorno em `0x1013` no `RedMagicDriver` e `CoolerBLEManager`.
 
-## [AL-COOLER-010] Protocolo BGR na Característica 0x1013 do REDMAGIC 5 Pro e Remoção de Telemetria Fictícia
+## [AL-COOLER-010] Protocolo BGR na Característica 0x1013 do REDMAGIC 5 Pro e Remoção de Telemetria Fictícia *(Item 1 superado por [AL-COOLER-013])*
 * **Erro:**
   1. O LED físico do cooler REDMAGIC 5 Pro permanecia aceso em vermelho vivo no modo automático mesmo com o Mac frio (38°C–50°C), onde a cor calculada pelo Autopilot é Azul Puro `RGB(0, 100, 255)`.
   2. Questionamento sobre colisão GATT ou necessidade de re-enviar comandos de cor com mais frequência e se isso afetaria a rotação da ventoinha.
   3. Screenshots antigos continham uma linha de telemetria mockada (`❄️ 10°C · 🔥 38°C · ⚡️ 6200 RPM`) inexistente no hardware real.
 * **Causa-Raiz:**
-  1. Na característica GATT `0x1013`, o microcontrolador de LED do REDMAGIC 5 Pro mapeia os canais de cor na ordem BGR (`[effect, Blue, Green, Red]`). Ao enviar em RGB direto `[04, R=00, G=64, B=FF]`, o byte 3 (`0xFF` = 255) caía no canal Vermelho físico e o byte 1 (Azul) ficava em 0, acendendo o LED em vermelho a 100% de brilho.
+  1. *(Superado por `[AL-COOLER-013]`)* — A hipótese de ordem BGR estava invertida: enviar `[04, FF, 64, 00]` colocava `0xFF` no byte 1 (canal Vermelho real `[effect, R, G, B]`), travando o LED físico em vermelho vivo.
   2. A característica de ventoinha `0x1012` é independente da característica de luz `0x1013`. O motor mantém seu PWM ininterrupto. O log já confirmava entregas a cada 30s (`write confirmed`), logo o problema não era falta de repetição nem colisão, e sim os bytes trocados.
   3. O REDMAGIC 5 Pro tem `hasTelemetryStream: false` (não expõe RPM nem sonda térmica interna via BLE).
 * **Solução Permanente:**
@@ -145,6 +145,39 @@
   4. **Consultas vs ACKs**: Respostas de escrita usam `bytes[2] == 0x00` (apenas ACK); somente quadros `bytes[2] == 0x08` refletem estado real de modo de trabalho (`0x05 0x08`) ou mesa (`0x07 0x08`).
   5. **Efeitos LED (`0x10 0x01 0x10`)**: `0x07` (`1300`) = Rainbow; `0x0A` (`7000`) com `colorCount = 0x09` = Colorful Breath; `0x0A` com `colorCount = 0x01` = Monochrome Breath; `0x09` (`255`) = Solid; `[0x05, 0x01, 0x00, 0x00, 0x03]` = Off.
 * **Solução Permanente:** Implementados `BR64WorkMode`, throttling dinâmico por USB-PD com reaplicação automática quando a fonte negocia potência superior, diferenciação estrita `0x08` vs `0x00`, exibição de `Frio / Hot / RPM / W` e alerta `< 30W` em `CoolerPanelView` + `TurboStatusView`.
+
+## [AL-COOLER-013] Correção do Bug do LED Vermelho no REDMAGIC 5 Pro (`0x1013` RGB vs BGR + Perímetro HSV Saturado)
+* **Erro:** Mesmo após `[AL-COOLER-010]`, o LED físico do `RM Magcooler 5pro` continuava aceso em vermelho no modo térmico azul (`< 65°C`), e cores de transição entre `65°C` e `75°C` eram ignoradas pelo firmware.
+* **Evidência Real (`~/.cooler.log` + protocolo oficial `cn.nubia.externdevice` V3.4.0):**
+  1. A engenharia reversa de `cn.nubia.externdevice` V3.4.0 / `Hitomatito/RedmagicCooler` (testado em hardware real Heat Sink 5 Pro) comprova que `0x1013` (`props = 0x1A`: `.read | .write | .notify`, sem `.writeWithoutResponse`) usa ordem padrão `[effect, R, G, B]` (`0x01` Rainbow, `0x02` Colorful Breath, `0x03` Mono Breath, `0x04` Steady; Off = `[0x04, 0, 0, 0]`).
+  2. O commit `25c54f3` (`[AL-COOLER-010]`) inverteu indevidamente as escritas do 5 Pro para BGR, enviando `[04, FF, 64, 00]` (`R=255, G=100, B=0` — vermelho vivo) sempre que o Mac estava `< 65°C`.
+  3. Sondagem GATT ao vivo no Build 26 provou que `ATT_READ_REQ` em `0x1013` no firmware do 5 Pro sempre retorna o inicializador estático `04 FF 64 00` mesmo após escritas confirmadas de `[04 00 64 FF]`, de modo que o readback de `0x1013` não ecoa escritas no 5 Pro e a validação de cor requer inspeção visual.
+* **Solução Permanente:**
+  1. `RedMagicDriver.encodeLightPayload` restaurado para `[effect, R, G, B]` (e `[0x04, 0, 0, 0]` para Off no 5 Pro) com log de propriedades GATT descobertas.
+  2. `AutopilotPolicy.heatColor` atualizado na Zona 2 (`blueMaxC..yellowC`) para interpolar ao longo do perímetro HSV (`S=1, V=1`, `216.47° → 51.76°`), garantindo `max == 255, min == 0` em toda a faixa térmica (`35°C..95°C`).
+  3. `AppDelegate.scheduleLedReassertion` reforçado com reenvio primário em `0.50s` + follow-up em `1.20s` após trocas de `0x1011`.
+
+## [AL-COOLER-014] Ressurreição de UUID Legado no "Change Device" Bloqueando Varredura BLE de Novos Coolers (Black Shark)
+* **Erro:** Ao clicar em `Change Device…` para trocar do REDMAGIC 5 Pro para um Black Shark (Shark Arsenal), o app nunca iniciava a varredura (`BLE — scanning for device selection` ausente no log) e voltava imediatamente a reconectar no REDMAGIC 5 Pro antigo (`BLE — reconnecting to selected peripheral`).
+* **Causa-Raiz:**
+  1. `CoolerBLEManager.preferredDeviceUUIDString` lia o domínio legado `UserDefaults(suiteName: "com.redmagic.cooler")` sempre que `PreferredDeviceUUID` era removido de `UserDefaults.standard` (`com.smartcooler.mac`), regravando o UUID antigo do REDMAGIC 5 Pro imediatamente após `changeDevice()`.
+  2. `startScanning()` não diferenciava reconexão de descoberta explícita (`forceDiscovery`), entrando no atalho `knownPeripheral()` e mudando `phase` para `.connecting` (`isBusy == true`), o que ocultava o `DevicePickerView`.
+  3. `didDiscover` descartava anúncios sem nome local antes de checar `DeviceProfile.matching` por Manufacturer Data (`0x8F 0x03`) ou Service UUID (`A0A0`), e ignorava upgrades de `SCAN_RSP`.
+* **Solução Permanente:**
+  1. Migração única do domínio legado no `init` protegida por `Config.Key.legacyDeviceMigrated`, removendo qualquer leitura de `com.redmagic.cooler` do getter `preferredDeviceUUIDString`.
+  2. `resetForRescan()` limpa `PreferredDeviceUUID` + `PreferredDeviceProfileId`, força `forceDiscovery: true` e arma fallback de `1.5s` caso `cancelPeripheralConnection` não entregue callback imediato; `armScanSettleTimer()` registra resumo da varredura no `~/.cooler.log`.
+  3. `didDiscover` prioriza `CBAdvertisementDataLocalNameKey`, executa `DeviceProfile.matching` antes do guard de nome vazio e atualiza candidatos se um `SCAN_RSP` posterior elevar o suporte. `DeviceProfile` e `BlackSharkDriver` ampliados para `A0A0` (16/128-bit), `BR52`, `discoverServices(nil)` e `preferredWriteType` adaptativo.
+
+## [AL-COOLER-015] Black Shark 6 Max (BR64 FW `1.1.9`): 40W Reais Exigem `Custom Gear 5` (`04 05`), Não Preset `Overclock` (`01 00`)
+* **Erro:** Ao acionar Turbo (100%), Auto Tier 4 (100%) ou Manual Max (95–100%) no Black Shark 6 Max (BR64, FW `1.1.9`), o cooler travava em `25W` (`0x19`, ~5100–5460 RPM) mesmo com `vinTier = 15` (`15V` PD) e `Low-TEC = OFF`, enquanto o slider manual no app oficial Shark Arsenal atingia `40W` (`0x28`, ~5700 RPM). Adicionalmente, um quadro inicial de wake com `vinTier = 0` rebaixava momentaneamente a marcha para Gear 1 (`8W`).
+* **Evidência Real (`~/.cooler.log`, readback pós-CCCD de `0x05 0x05 0x08` antes do sync):**
+  1. Com o cooler rodando a 40W pelo app oficial Shark Arsenal, a leitura imediata retornou `8B 06 20 00 0E 37 44 16 28 0F 01` (`watts=40W`, `rpm=5700`, `vinTier=15`) e **`86 05 08 00 04 05`** (`WorkMode = 0x04 Custom`, `gear = 0x05`).
+  2. Em contraste, `06 05 00 00 01 00` (`Overclock`) e `06 05 00 00 04 04` (`Custom Gear 4`) produziram ambos exatamente `25W` (`0x19`) na mesma fonte/cabo.
+* **Solução Permanente:**
+  1. `BlackSharkDriver.coolingCommands` no BR64 passa a usar sempre `BR64WorkMode.custom` (`0x04`) com marcha `1..5` limitada por `br64MaxCustomGear(forInputVoltsTier:)` — enviando **`[0x06, 0x05, 0x00, 0x00, 0x04, 0x05]`** para Turbo/Max (40W reais em `vinTier >= 15`), além de ajustar `.medium` (`>= 75%` -> Gear 4, `< 75%` -> Gear 3) para expor todas as 5 marchas.
+  2. `br64MaxCustomGear`, `br64AllowsOverclock` e `coolerNote` ignoram `vinTier == 0` transitório de wake; consultas iniciais do BR64 disparam após o CCCD assentar (`0.30s..0.78s`) com `syncHardwareToActiveMode` diferido para `1.00s`.
+  3. Controle `Low-TEC (Anti-gelo)` (`0x05 0x06 0x00 0x00 <00|01>`) exposto no painel Cooling exclusivamente para coolers com `supportsLowTec == true`.
+
 
 
 

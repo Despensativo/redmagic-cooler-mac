@@ -118,6 +118,9 @@ extension AppDelegate {
         manualTimerRow.setRemaining(manualTimer.remainingText())
         manualTimerRow.setEnabled(enabled)
 
+        lowTecToggle.setState(ble.lowTecEnabled)
+        lowTecToggle.setEnabled(enabled)
+
         // The picker narrates discovery entirely from these two, so it stays
         // truthful about scans that end without a result — including ones that
         // never start, because the adapter is off or was never allowed.
@@ -147,6 +150,7 @@ extension AppDelegate {
         rows.turboStatus.isHidden = !connected || (appMode != .turbo)
         rows.coolingSlider.isHidden = !connected || (appMode != .manual)
         rows.manualTimer.isHidden = !connected || (appMode != .manual)
+        rows.lowTecToggle.isHidden = !connected || !ble.supportsLowTec
         // The cooler's RGB ring remains active while linked (including Auto Standby),
         // so LED controls stay available whenever connected.
         rows.ledHeader.isHidden = !connected
@@ -163,6 +167,7 @@ extension AppDelegate {
             (turboStatus, !rows.turboStatus.isHidden),
             (coolingSlider, !rows.coolingSlider.isHidden),
             (manualTimerRow, !rows.manualTimer.isHidden),
+            (lowTecToggle, !rows.lowTecToggle.isHidden),
         ])
         applyPanelSegments(to: [
             (effectPicker, !rows.effect.isHidden),
@@ -288,7 +293,7 @@ extension AppDelegate {
                 statusDetail = ble.mode.isOn ? "Manual Cooling (\(ble.fanPercent)%)" : "Standby"
             } else {
                 if autopilot.currentTier == .standby {
-                    statusDetail = "Auto Standby (Idle < 50°C)"
+                    statusDetail = "Auto Standby (Idle < \(Int(round(autopilot.wakeThresholdC)))°C)"
                 } else {
                     statusDetail = "Auto \(autopilot.currentTier.label)"
                 }
@@ -329,7 +334,7 @@ extension AppDelegate {
                                       rearmC: Config.Safety.condensationRearmC)
         }
         if switchMonitor.looksPoweredOff { return .powerSwitchOff }
-        if let vinTier = telemetry?.inputVoltsTier, vinTier < 12 {
+        if let vinTier = telemetry?.inputVoltsTier, vinTier > 0, vinTier < 12 {
             return .insufficientPower
         }
         if appMode == .turbo {

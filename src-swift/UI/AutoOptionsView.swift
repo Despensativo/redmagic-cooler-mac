@@ -20,10 +20,10 @@ final class AutoOptionsView: PanelRowView {
     }
 
     private static let milestones: [Milestone] = [
-        Milestone(tier: .tier1_low,   tempText: "≥ 50°", fanText: "40% Quiet"),
-        Milestone(tier: .tier2_med,   tempText: "≥ 60°", fanText: "60% Med"),
-        Milestone(tier: .tier3_high,  tempText: "≥ 65°", fanText: "80% Boost"),
-        Milestone(tier: .tier4_turbo, tempText: "≥ 70°", fanText: "100% Max"),
+        Milestone(tier: .tier1_low,   tempText: "≥ 40°", fanText: "40% Quiet"),
+        Milestone(tier: .tier2_med,   tempText: "≥ 46°", fanText: "60% Med"),
+        Milestone(tier: .tier3_high,  tempText: "≥ 52°", fanText: "80% Boost"),
+        Milestone(tier: .tier4_turbo, tempText: "≥ 58°", fanText: "100% Max"),
     ]
 
     private var currentTier: CoolingTier = .standby

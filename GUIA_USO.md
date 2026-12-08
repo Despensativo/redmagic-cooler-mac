@@ -42,8 +42,8 @@ O aplicativo implementa o princípio de **Zero Contaminação de Pacotes**:
 Para conciliar máxima refrigeração com total segurança contra condensação (gotículas de água na carcaça de alumínio):
 
 1. **Faixa do Slider de Engajamento:** Ajustável de **38°C até 85°C** (anteriormente travado em 45°C mínimo).
-2. **Engajamento Térmico:** Quando a temperatura do die do Mac atinge o limite configurado (ex: ≥ 45°C ou 50°C), o cooler é ativado de imediato.
-3. **Resfriamento Contínuo até 38°C:** Após ativado, o cooler continua ligado (passando para o modo de rotação suave de 60%) dissipando o calor acumulado enquanto a temperatura estiver acima de **38°C**.
+2. **Engajamento Térmico (Curva 40° / 46° / 52° / 58°C):** Quando a temperatura do die do Mac atinge `≥ 40°C`, o cooler liga no mínimo (Tier 1, 40%), escala em `46°C` (60%) e `52°C` (80%) e entra na potência máxima (Tier 4, 100% / Overclock) em `≥ 58°C`.
+3. **Resfriamento Contínuo até 38°C:** Após ativado, o cooler continua ligado dissipando o calor acumulado enquanto a temperatura estiver acima de **38°C**.
 4. **Desligamento Completo (< 38°C):** Quando o chip do MacBook atinge menos de **38°C**, o cooler desliga 100% (Standby, 0% fan) para evitar condensação e economia de energia.
 5. **Anti-Oscilação:** Uma vez desligado, ele permanece em Standby até que o Mac esquente novamente e alcance a temperatura do slider.
 

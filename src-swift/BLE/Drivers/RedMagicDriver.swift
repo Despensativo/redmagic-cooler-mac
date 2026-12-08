@@ -65,6 +65,12 @@ final class RedMagicDriver: CoolerDriver {
 
     func didDiscoverCharacteristics(characteristics: [CBUUID: CBCharacteristic], peripheral: CBPeripheral) {
         self.peripheral = peripheral
+        let propsSummary = characteristics
+            .map { "\($0.key.uuidString.lowercased()):0x\(String(format: "%02X", $0.value.properties.rawValue))" }
+            .sorted()
+            .joined(separator: ", ")
+        EventLogger.record("REDMAGIC — discovered chars [\(propsSummary)]")
+
         for (uuid, char) in characteristics {
             let str = uuid.uuidString.lowercased()
             if str.contains("1011") { modeChar = char }
@@ -159,16 +165,28 @@ final class RedMagicDriver: CoolerDriver {
         }
     }
 
+    static func encodeLightPayload(effect: UInt8, color: RGB, is5Pro: Bool) -> [UInt8] {
+        if effect == LedEffect.DeviceEffect.off.rawValue {
+            // Official Nubia/Goper protocol defines effects 0x01..0x04 and turns LEDs off via steady black [0x04, 0, 0, 0] on 5 Pro.
+            return [is5Pro ? LedEffect.DeviceEffect.steady.rawValue : 0x00, 0x00, 0x00, 0x00]
+        }
+        // Standard [effect, R, G, B] across all REDMAGIC generations (4 Pro / 5 Pro / 6 Pro / 8 Pro).
+        return [effect, color.r, color.g, color.b]
+    }
+
     func setLight(effect: UInt8, color: RGB, peripheral: CBPeripheral) {
         guard let lightChar else { return }
-        // REDMAGIC Cooler 5 Pro hardware uses BGR wire byte order [effect, B, G, R].
-        // Sending standard RGB [R, G, B] causes cold temperatures (Blue: R=0, G=100, B=255)
-        // to map byte 3 (Red channel) to 255, displaying physically bright Red on hardware!
-        let colorBytes: [UInt8] = is5Pro ? [color.b, color.g, color.r] : [color.r, color.g, color.b]
-        let payload = [effect] + colorBytes
+        let payload = Self.encodeLightPayload(effect: effect, color: color, is5Pro: is5Pro)
         let hexStr = payload.map { String(format: "%02X", $0) }.joined(separator: " ")
         EventLogger.record("REDMAGIC — setLight effect \(effect), RGB(\(color.r),\(color.g),\(color.b)) -> bytes: [\(hexStr)]")
-        peripheral.writeValue(Data(payload), for: lightChar, type: .withResponse)
+        let writeType: CBCharacteristicWriteType = lightChar.properties.contains(.write) ? .withResponse : .withoutResponse
+        peripheral.writeValue(Data(payload), for: lightChar, type: writeType)
+        if writeType == .withoutResponse && lightChar.properties.contains(.read) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak peripheral, weak lightChar] in
+                guard let peripheral, let lightChar else { return }
+                peripheral.readValue(for: lightChar)
+            }
+        }
     }
 
     func handleCharacteristicUpdate(characteristic: CBCharacteristic, peripheral: CBPeripheral) -> DriverUpdate {

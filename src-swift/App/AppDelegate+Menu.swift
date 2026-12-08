@@ -17,6 +17,7 @@ struct MenuRows {
     let turboStatus: NSMenuItem
     let coolingSlider: NSMenuItem
     let manualTimer: NSMenuItem
+    let lowTecToggle: NSMenuItem
     let ledHeader: NSMenuItem
     let effect: NSMenuItem
     let breathToggle: NSMenuItem
@@ -129,6 +130,13 @@ extension AppDelegate: NSMenuDelegate {
         let manualTimerItem = wrap(manualTimerRow)
         menu.addItem(manualTimerItem)
 
+        lowTecToggle = LowTecToggleView(width: width)
+        lowTecToggle.onToggle = { [weak self] in self?.setLowTec($0) }
+        lowTecToggle.panelSegment = .bottom
+        let lowTecToggleItem = wrap(lowTecToggle)
+        lowTecToggleItem.isHidden = true
+        menu.addItem(lowTecToggleItem)
+
         let ledHeader = wrap(SectionHeaderRow(width: width, title: "Light"))
         menu.addItem(ledHeader)
 
@@ -190,6 +198,7 @@ extension AppDelegate: NSMenuDelegate {
                         turboStatus: turboStatusItem,
                         coolingSlider: coolingSliderItem,
                         manualTimer: manualTimerItem,
+                        lowTecToggle: lowTecToggleItem,
                         ledHeader: ledHeader,
                         effect: effectItem,
                         breathToggle: breathToggleItem,

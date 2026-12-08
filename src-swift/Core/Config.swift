@@ -42,6 +42,7 @@ enum Config {
     enum Key {
         static let preferredDevice = "PreferredDeviceUUID"
         static let preferredDeviceProfileId = "PreferredDeviceProfileId"
+        static let legacyDeviceMigrated = "LegacyPreferredDeviceMigrated"
         static let appMode         = "AppMode"             // AppMode.rawValue
         static let engageC         = "AutopilotEngageTempC" // Double, °C
         static let shutoffC        = "AutopilotShutoffTempC" // Double, °C
@@ -126,16 +127,16 @@ enum Config {
 
     enum Autopilot {
         /// Deterministic 4-stage Step-Ladder Trigger Thresholds (°C)
-        static let tier1TriggerC: Double = 50.0 // Min active cooling floor (40% fan)
-        static let tier2TriggerC: Double = 60.0 // Medium cooling (60% fan)
-        static let tier3TriggerC: Double = 65.0 // High boost (80% fan)
-        static let tier4TriggerC: Double = 70.0 // Full Turbo limit (100% fan)
+        static let tier1TriggerC: Double = 40.0 // Min active cooling floor (40% fan)
+        static let tier2TriggerC: Double = 46.0 // Medium cooling (60% fan)
+        static let tier3TriggerC: Double = 52.0 // High boost (80% fan)
+        static let tier4TriggerC: Double = 58.0 // Full Turbo limit (100% fan)
 
         /// Asymmetric Anti-Chattering Release Thresholds (°C)
-        static let tier1ReleaseC: Double = 46.0 // 4°C buffer below 50°C (allows fanless idle Mac at 43-45°C to release to Standby)
-        static let tier2ReleaseC: Double = 55.0 // 5°C buffer below 60°C
-        static let tier3ReleaseC: Double = 61.0 // 4°C buffer below 65°C
-        static let tier4ReleaseC: Double = 66.0 // 4°C buffer below 70°C
+        static let tier1ReleaseC: Double = 38.0 // 2°C buffer below 40°C (aligns with 38°C condensation re-arm floor)
+        static let tier2ReleaseC: Double = 43.0 // 3°C buffer below 46°C
+        static let tier3ReleaseC: Double = 49.0 // 3°C buffer below 52°C
+        static let tier4ReleaseC: Double = 55.0 // 3°C buffer below 58°C
 
         /// Step-down anti-chattering dwell time (seconds)
         static let stepDownDwellSeconds: TimeInterval = 20.0
@@ -150,7 +151,7 @@ enum Config {
         static let cooldownDwell: TimeInterval = 20.0
         static let tempMinC: Double = 30.0
         static let tempMaxC: Double = 80.0
-        static let engageDefaultC: Double = 50.0
+        static let engageDefaultC: Double = 40.0
         static let engageMinC: Double = tempMinC + 2.0
         static let engageMaxC: Double = tempMaxC
         static let shutoffDefaultC: Double = 38.0

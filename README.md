@@ -66,11 +66,11 @@ Generic 10W–15W smartphone coolers lack the thermal pump capacity to penetrate
 
 ### 🧠 Deterministic 4-Stage Step-Ladder Autopilot (v3.1)
 - **Engineered for Apple Silicon:** Replaces unpredictable continuous curves with 4 deterministic stages calibrated for M1–M4 thermal dynamics:
-  - **Standby (< 50°C):** 0% fan / 0W TEC during quiet idle tasks.
-  - **Tier 1 — Quiet (≥ 50°C):** 40% fan (`.low`) with release below 42°C.
-  - **Tier 2 — Balanced (≥ 60°C):** 60% fan (`.medium`) with release below 55°C.
-  - **Tier 3 — Boost (≥ 65°C):** 80% fan (`.medium`) with release below 61°C.
-  - **Tier 4 — Turbo (≥ 70°C):** 100% fan (`.max`) with release below 66°C for peak thermal defense.
+  - **Standby (< 40°C):** 0% fan / 0W TEC during quiet idle tasks.
+  - **Tier 1 — Quiet (≥ 40°C):** 40% fan (`.low`) with release below 38°C.
+  - **Tier 2 — Balanced (≥ 46°C):** 60% fan (`.medium`) with release below 43°C.
+  - **Tier 3 — Boost (≥ 52°C):** 80% fan (`.medium`) with release below 49°C.
+  - **Tier 4 — Turbo (≥ 58°C):** 100% fan (`.max`) with release below 55°C for peak thermal defense.
 - **Asymmetric Hysteresis & Dynamic Dwell:** Instant step-up on thermal spikes; 20-second dwell buffer on cooldowns to protect Peltier semiconductors from cycling fatigue, with automatic 3-second velocity bypass on rapid thermal drops ($dT/dt \le -3^\circ\text{C/s}$).
 
 ### ❄️ Universal Condensation & Frost Safety Governor

@@ -51,7 +51,7 @@ enum AutoProfile: String, CaseIterable {
     var caption: String {
         switch self {
         case .stepLadder:
-            return "Deterministic 4-stage ladder (50°/60°/65°/70°C) with anti-chattering dwell and safety."
+            return "Deterministic 4-stage ladder (40°/46°/52°/58°C) with anti-chattering dwell and safety."
         case .balanced:
             return "Quiet min power below threshold. Progressive ramp up to 100% when threshold is reached."
         case .smartMax:
@@ -239,7 +239,7 @@ final class AutopilotPolicy {
             return .standby
         }
 
-        // Current is Standby: holds Standby until dieC >= tier1TriggerC (50°C)
+        // Current is Standby: holds Standby until dieC >= tier1TriggerC (40°C)
         return .standby
     }
 
@@ -302,9 +302,9 @@ final class AutopilotPolicy {
 
         if candidate > currentTier {
             // Standby -> Tier 1 Anti-Spike Dwell:
-            // Require temperature >= 50.0°C to be confirmed for standbyWakeDwellSeconds (4.0s)
+            // Require temperature >= 40.0°C to be confirmed for standbyWakeDwellSeconds (4.0s)
             // before waking the cooler, rejecting transient 1-second micro-spikes on idle Mac.
-            // Urgent heat (>= 60°C or .serious/.critical) bypasses dwell immediately.
+            // Urgent heat (>= 46°C or .serious/.critical) bypasses dwell immediately.
             let isStandbyToTier1 = (currentTier == .standby && candidate == .tier1_low)
             let isUrgent = (dieC >= Config.Autopilot.tier2TriggerC || thermalState == .serious || thermalState == .critical)
 
@@ -383,6 +383,26 @@ final class AutopilotPolicy {
                         reason: "Mac \(tempStr) (\(thermalState.rawValue))")
     }
 
+    private static func hsvPerimeterColor(hueDegrees hRaw: Double) -> RGB {
+        let h = hRaw.clamped(to: 0.0...360.0)
+        func ch(_ x: Double) -> UInt8 {
+            UInt8((x * 255.0).rounded().clamped(to: 0.0...255.0))
+        }
+        if h < 60.0 {
+            return RGB(r: 255, g: ch(h / 60.0), b: 0)
+        } else if h < 120.0 {
+            return RGB(r: ch((120.0 - h) / 60.0), g: 255, b: 0)
+        } else if h < 180.0 {
+            return RGB(r: 0, g: 255, b: ch((h - 120.0) / 60.0))
+        } else if h < 240.0 {
+            return RGB(r: 0, g: ch((240.0 - h) / 60.0), b: 255)
+        } else if h < 300.0 {
+            return RGB(r: ch((h - 240.0) / 60.0), g: 0, b: 255)
+        } else {
+            return RGB(r: 255, g: 0, b: ch((360.0 - h) / 60.0))
+        }
+    }
+
     /// Calculates realistic thermal LED colour based on host Mac hardware family.
     /// Thermal scale: Azul (frio/mínimo) -> Amarelo (moderado) -> Laranja (sustentado) -> Vermelho (crítico).
     func heatColor(for dieC: Double?, macModel: String = SystemInfo.macModel) -> RGB {
@@ -395,12 +415,11 @@ final class AutopilotPolicy {
             // 1. Azul Puro / Frio
             return RGB(r: 0, g: 100, b: 255)
         } else if dieC <= t.yellowC {
-            // 2. Transição Azul -> Amarelo
-            let f = (dieC - t.blueMaxC) / (t.yellowC - t.blueMaxC)
-            let r = UInt8((255.0 * f).rounded().clamped(to: 0...255))
-            let g = UInt8((100.0 + 120.0 * f).rounded().clamped(to: 0...255))
-            let b = UInt8((255.0 * (1.0 - f)).rounded().clamped(to: 0...255))
-            return RGB(r: r, g: g, b: b)
+            // 2. Transição Azul (0,100,255 -> 216.47°) -> Amarelo (255,220,0 -> 51.76°) no perímetro HSV (S=1, V=1)
+            let f = ((dieC - t.blueMaxC) / (t.yellowC - t.blueMaxC)).clamped(to: 0.0...1.0)
+            let hStart = 240.0 - 60.0 * (100.0 / 255.0) // 216.470588° -> RGB(0, 100, 255)
+            let hEnd   = 60.0 * (220.0 / 255.0)         //  51.764706° -> RGB(255, 220, 0)
+            return Self.hsvPerimeterColor(hueDegrees: hStart + (hEnd - hStart) * f)
         } else if dieC <= t.orangeC {
             // 3. Transição Amarelo -> Laranja
             let f = (dieC - t.yellowC) / (t.orangeC - t.yellowC)

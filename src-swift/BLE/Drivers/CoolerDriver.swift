@@ -8,6 +8,7 @@ enum DriverUpdate: Equatable {
     case fan(UInt8)
     case mountAttached(Bool)
     case telemetry(CoolerTelemetry)
+    case lowTec(Bool)
 }
 
 /// Common protocol implemented by all brand-specific cooler drivers.
@@ -48,6 +49,17 @@ protocol CoolerDriver: AnyObject {
     /// Handles an incoming notification or read-back from a characteristic.
     func handleCharacteristicUpdate(characteristic: CBCharacteristic, peripheral: CBPeripheral) -> DriverUpdate
 
+    /// Whether this cooler supports hardware Low-TEC (anti-freeze) control.
+    var supportsLowTec: Bool { get }
+
+    /// Enables or disables hardware Low-TEC protection (when supported).
+    func setLowTec(enabled: Bool, peripheral: CBPeripheral)
+
     /// Cleans up timers, cancels pending dispatches, and releases references upon disconnect.
     func disconnect()
+}
+
+extension CoolerDriver {
+    var supportsLowTec: Bool { false }
+    func setLowTec(enabled: Bool, peripheral: CBPeripheral) {}
 }

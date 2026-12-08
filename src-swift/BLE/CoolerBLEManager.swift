@@ -95,6 +95,10 @@ final class CoolerBLEManager: NSObject {
     /// they're updated both by our writes (optimistically) and by read-backs.
     private(set) var mode: CoolingMode = .off
     private(set) var fanPercent: UInt8 = 0
+    /// Whether the connected cooler supports hardware Low-TEC (anti-freeze) control.
+    var supportsLowTec: Bool { activeDriver?.supportsLowTec ?? false }
+    /// Last confirmed or commanded Low-TEC state (`nil` until reported by hardware).
+    private(set) var lowTecEnabled: Bool?
 
     /// True while we hold a peripheral with a live — or half-open — link worth
     /// tearing down at quit.
@@ -106,14 +110,28 @@ final class CoolerBLEManager: NSObject {
     /// decides how `startScanning` reconnects, not whether the menu should
     /// offer to. With nothing saved the menu leads with the picker instead.
     private var preferredDeviceUUIDString: String? {
-        if let saved = UserDefaults.standard.string(forKey: Config.Key.preferredDevice) {
-            return saved
+        UserDefaults.standard.string(forKey: Config.Key.preferredDevice)
+    }
+
+    /// One-time migration of the saved cooler UUID from the legacy bundle domain
+    /// (`com.redmagic.cooler`). Must never run in a getter, otherwise "Change Device"
+    /// immediately resurrects the old REDMAGIC UUID instead of scanning for new coolers.
+    static func migrateLegacyPreferredDeviceIfNeeded(
+        defaults: UserDefaults = .standard,
+        legacyDefaults: UserDefaults? = UserDefaults(suiteName: "com.redmagic.cooler")
+    ) {
+        guard !defaults.bool(forKey: Config.Key.legacyDeviceMigrated) else { return }
+        defaults.set(true, forKey: Config.Key.legacyDeviceMigrated)
+        if defaults.string(forKey: Config.Key.preferredDevice) == nil,
+           let legacy = legacyDefaults?.string(forKey: Config.Key.preferredDevice),
+           !legacy.isEmpty {
+            defaults.set(legacy, forKey: Config.Key.preferredDevice)
         }
-        if let legacy = UserDefaults(suiteName: "com.redmagic.cooler")?.string(forKey: Config.Key.preferredDevice) {
-            UserDefaults.standard.set(legacy, forKey: Config.Key.preferredDevice)
-            return legacy
-        }
-        return nil
+    }
+
+    override init() {
+        super.init()
+        Self.migrateLegacyPreferredDeviceIfNeeded()
     }
 
     var hasKnownDevice: Bool {
@@ -151,6 +169,11 @@ final class CoolerBLEManager: NSObject {
     /// wait for that disconnect, and its callback must not schedule a reconnect
     /// to the device the user is replacing.
     private var rescanAfterDisconnect = false
+    /// Fallback timer in case cancelling an in-flight `.connecting` peripheral
+    /// does not emit a disconnect callback promptly.
+    private var pendingRescanFallback: DispatchWorkItem?
+    /// Forces a real BLE discovery scan instead of auto-reconnecting to a cached UUID.
+    private var pendingForceDiscovery = false
 
     /// The active hardware driver bound strictly to the selected profile.
     private var activeDriver: CoolerDriver?
@@ -216,8 +239,11 @@ final class CoolerBLEManager: NSObject {
     ///
     /// Safe to call repeatedly; it will not disturb an attempt already in
     /// flight.
-    func startScanning(userInitiated: Bool = false) {
+    func startScanning(userInitiated: Bool = false, forceDiscovery: Bool = false) {
         connectionRequested = true
+        if forceDiscovery {
+            pendingForceDiscovery = true
+        }
         if userInitiated {
             consecutiveTimeouts = 0
             cancellingTimedOutConnect = false
@@ -237,7 +263,10 @@ final class CoolerBLEManager: NSObject {
         }
         guard !rescanAfterDisconnect else { return }
 
-        if let known = knownPeripheral() {
+        let discoverOnly = forceDiscovery || pendingForceDiscovery
+        pendingForceDiscovery = false
+
+        if !discoverOnly, let known = knownPeripheral() {
             // macOS still shows it connected: that's a stale link from an
             // aborted session. Drop it so the cooler frees its single slot,
             // then reconnect — driven by didDisconnectPeripheral, with a
@@ -305,6 +334,13 @@ final class CoolerBLEManager: NSObject {
         let timer = Timer(timeInterval: Config.BLE.scanSettleWindow, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.central?.stopScan()
+            let supportedNames = self.candidates.compactMap { $0.isSupported ? $0.name : nil }
+            let unsupportedNames = self.candidates.compactMap {
+                if case .unsupported = $0.support { return $0.name }
+                return nil
+            }
+            let otherCount = self.candidates.count - supportedNames.count - unsupportedNames.count
+            EventLogger.record("BLE — scan complete: \(supportedNames.count) supported [\(supportedNames.joined(separator: ", "))], \(unsupportedNames.count) unsupported [\(unsupportedNames.joined(separator: ", "))], \(otherCount) other")
             self.setPhase(.idle)
             self.delegate?.bleManager(self, needsDeviceSelection: self.candidates)
         }
@@ -389,16 +425,29 @@ final class CoolerBLEManager: NSObject {
         candidates = []
         consecutiveTimeouts = 0
         cancellingTimedOutConnect = false
+        clearingStaleLink = false
+        pendingForceDiscovery = true
         profile = nil
         activeDriver?.disconnect()
         activeDriver = nil
+        lowTecEnabled = nil
+        UserDefaults.standard.set(true, forKey: Config.Key.legacyDeviceMigrated)
+        UserDefaults.standard.removeObject(forKey: Config.Key.preferredDevice)
         UserDefaults.standard.removeObject(forKey: Config.Key.preferredDeviceProfileId)
 
         if let peripheral, peripheral.state != .disconnected {
             rescanAfterDisconnect = true
             setPhase(.scanning)
             central?.cancelPeripheralConnection(peripheral)
+            let fallback = DispatchWorkItem { [weak self] in
+                guard let self, self.rescanAfterDisconnect else { return }
+                EventLogger.record("BLE — rescan teardown fallback triggered; starting discovery scan")
+                _ = self.resumeRescanIfPending()
+            }
+            pendingRescanFallback = fallback
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: fallback)
         } else {
+            rescanAfterDisconnect = false
             self.peripheral = nil
             setPhase(.idle)
         }
@@ -411,6 +460,8 @@ final class CoolerBLEManager: NSObject {
         scanSettleTimer = nil
         pendingReconnect?.cancel()
         pendingReconnect = nil
+        pendingRescanFallback?.cancel()
+        pendingRescanFallback = nil
     }
 
     /// Resumes a "Change Device" scan, if this teardown was the one it asked
@@ -425,8 +476,10 @@ final class CoolerBLEManager: NSObject {
     private func resumeRescanIfPending() -> Bool {
         guard rescanAfterDisconnect else { return false }
         rescanAfterDisconnect = false
+        pendingRescanFallback?.cancel()
+        pendingRescanFallback = nil
         peripheral = nil
-        startScanning()
+        startScanning(userInitiated: true, forceDiscovery: true)
         return true
     }
 
@@ -491,6 +544,14 @@ final class CoolerBLEManager: NSObject {
         }
     }
 
+    /// Toggles hardware Low-TEC (anti-freeze) protection on supported coolers (e.g. Black Shark 6 Max).
+    func setLowTec(enabled: Bool) {
+        guard isConnected, let activeDriver, activeDriver.supportsLowTec, let peripheral else { return }
+        lowTecEnabled = enabled
+        activeDriver.setLowTec(enabled: enabled, peripheral: peripheral)
+        delegate?.bleManagerDidChangeSettings(self)
+    }
+
 }
 
 // ── Central manager delegate ─────────────────────────────────────────────────
@@ -503,7 +564,7 @@ extension CoolerBLEManager: CBCentralManagerDelegate {
         case .poweredOn:
             EventLogger.record("BLE — adapter powered on")
             if connectionRequested {
-                startScanning()
+                startScanning(forceDiscovery: pendingForceDiscovery)
             } else {
                 setPhase(.idle)
             }
@@ -533,33 +594,46 @@ extension CoolerBLEManager: CBCentralManagerDelegate {
                         didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any],
                         rssi RSSI: NSNumber) {
-        let name = peripheral.name
-            ?? advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        let advertisedName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cachedName = peripheral.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawName = (advertisedName?.isEmpty == false ? advertisedName : nil)
+            ?? (cachedName?.isEmpty == false ? cachedName : nil)
             ?? ""
-        // An unnamed device can be neither identified nor usefully reported.
-        guard !name.isEmpty else { return }
-        guard !candidates.contains(where: { $0.peripheral.identifier == peripheral.identifier })
-        else { return }
 
         let support: DiscoveredDevice.Support
-        if let matched = DeviceProfile.matching(deviceName: name, advertisementData: advertisementData) {
+        let displayName: String
+        if let matched = DeviceProfile.matching(deviceName: rawName, advertisementData: advertisementData) {
             support = .supported(matched)
-        } else if DeviceProfile.looksLikeVendorDevice(deviceName: name) {
-            support = .unsupported
+            displayName = rawName.isEmpty ? matched.modelName : rawName
         } else {
-            support = .other
+            // An unnamed device that didn't match by Manufacturer Data or Service UUID
+            // can be neither identified nor usefully reported.
+            guard !rawName.isEmpty else { return }
+            displayName = rawName
+            support = DeviceProfile.looksLikeVendorDevice(deviceName: rawName) ? .unsupported : .other
         }
 
-        candidates.append(DiscoveredDevice(peripheral: peripheral,
-                                           name: name,
-                                           rssi: RSSI.intValue,
-                                           support: support))
+        let discovered = DiscoveredDevice(peripheral: peripheral,
+                                          name: displayName,
+                                          rssi: RSSI.intValue,
+                                          support: support)
+
+        if let existingIndex = candidates.firstIndex(where: { $0.peripheral.identifier == peripheral.identifier }) {
+            let existing = candidates[existingIndex]
+            let upgraded = (!existing.isSupported && discovered.isSupported)
+                || (existing.name == existing.profile?.modelName && !rawName.isEmpty && rawName != existing.name)
+            guard upgraded else { return }
+            candidates[existingIndex] = discovered
+        } else {
+            candidates.append(discovered)
+        }
 
         switch support {
-        case .supported:
-            EventLogger.record("BLE — found supported \"\(name)\" at \(RSSI) dBm")
+        case .supported(let matched):
+            EventLogger.record("BLE — found supported \"\(displayName)\" (\(matched.modelName)) at \(RSSI) dBm")
         case .unsupported:
-            EventLogger.record("BLE — found unsupported vendor device \"\(name)\" at \(RSSI) dBm")
+            EventLogger.record("BLE — found unsupported vendor device \"\(displayName)\" at \(RSSI) dBm")
         case .other:
             // Logging every BLE device in radio range would drown the timeline.
             return
@@ -595,7 +669,7 @@ extension CoolerBLEManager: CBCentralManagerDelegate {
                          + (retries > 0 ? " (after \(retries) background retries)" : ""))
         setPhase(.discoveringServices)
         activeDriver?.didConnect(peripheral: peripheral)
-        peripheral.discoverServices([profile.serviceUUID])
+        peripheral.discoverServices(nil)
     }
 
     func centralManager(_ central: CBCentralManager,
@@ -606,6 +680,7 @@ extension CoolerBLEManager: CBCentralManagerDelegate {
         cancellingTimedOutConnect = false
         activeDriver?.disconnect()
         activeDriver = nil
+        lowTecEnabled = nil
         EventLogger.record("BLE — connect failed: \(error?.localizedDescription ?? "unknown")")
 
         // Move on to discovery rather than retrying the device being replaced.
@@ -622,6 +697,7 @@ extension CoolerBLEManager: CBCentralManagerDelegate {
         connectTimeoutTimer = nil
         activeDriver?.disconnect()
         activeDriver = nil
+        lowTecEnabled = nil
         let suppressLog = cancellingTimedOutConnect && consecutiveTimeouts >= 1 && error == nil
         cancellingTimedOutConnect = false
         if !suppressLog {
@@ -664,7 +740,11 @@ extension CoolerBLEManager: CBPeripheralDelegate {
             EventLogger.record("BLE — service discovery error: \(error.localizedDescription)")
         }
         guard let profile else { return }
-        guard let service = peripheral.services?.first(where: { $0.uuid == profile.serviceUUID })
+        let matchedService = peripheral.services?.first(where: { $0.uuid == profile.serviceUUID })
+            ?? peripheral.services?.first(where: {
+                profile.brand == "Black Shark" && $0.uuid.uuidString.lowercased().contains("a0a0")
+            })
+        guard let service = matchedService
         else {
             let found = peripheral.services?.map(\.uuid.uuidString).joined(separator: ", ") ?? "none"
             EventLogger.record("BLE — expected service \(profile.serviceUUID.uuidString) not found (saw: \(found))")
@@ -750,6 +830,10 @@ extension CoolerBLEManager: CBPeripheralDelegate {
 
         case .telemetry(let telemetry):
             delegate?.bleManager(self, didReceive: telemetry)
+
+        case .lowTec(let enabled):
+            self.lowTecEnabled = enabled
+            delegate?.bleManagerDidChangeSettings(self)
 
         case .none:
             break

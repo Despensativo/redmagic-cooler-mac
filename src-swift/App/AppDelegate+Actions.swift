@@ -239,6 +239,13 @@ extension AppDelegate {
         UserDefaults.standard.set(mode.rawValue, forKey: Config.Key.appMode)
     }
 
+    func setLowTec(_ enabled: Bool) {
+        guard !isSwitching else { return }
+        ble.setLowTec(enabled: enabled)
+        EventLogger.record("Low-TEC → \(enabled ? "ON" : "OFF")")
+        refresh()
+    }
+
     // ── LED ──────────────────────────────────────────────────────────────────
 
     func applyLedEffect(_ effect: LedEffect) {
@@ -277,7 +284,6 @@ extension AppDelegate {
     }
 
     @objc func changeDevice() {
-        UserDefaults.standard.removeObject(forKey: Config.Key.preferredDevice)
         scanAgainForDevices()
     }
 
@@ -286,7 +292,7 @@ extension AppDelegate {
     func scanAgainForDevices() {
         isSelectingDevice = true
         ble.resetForRescan()
-        ble.startScanning(userInitiated: true)
+        ble.startScanning(userInitiated: true, forceDiscovery: true)
         EventLogger.record("device scan requested")
         refresh()
     }

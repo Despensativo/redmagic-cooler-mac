@@ -88,83 +88,86 @@ func runTests() {
     let engine = AutopilotPolicy()
     engine.resetStandby(isStandby: true)
 
-    // A. Idle / Standby: Die at 45°C (< 50°C trigger) -> Standby (0% fan / .off)
-    var dec = engine.evaluate(thermalState: .nominal, dieC: 45.0, now: 1000)
+    // A. Idle / Standby: Die at 38.5°C (< 40°C trigger) -> Standby (0% fan / .off)
+    var dec = engine.evaluate(thermalState: .nominal, dieC: 38.5, now: 1000)
     assert(dec.tier.coolingTier == .standby && dec.tier.fanPercent == 0 && dec.tier.mode == .off,
-           "Expected Standby at 45°C, got \(dec.tier.label)")
-    print("  ✅ Step-Ladder Idle: 45°C (< 50°C) -> Standby (0% fan / OFF)")
+           "Expected Standby at 38.5°C, got \(dec.tier.label)")
+    print("  ✅ Step-Ladder Idle: 38.5°C (< 40°C) -> Standby (0% fan / OFF)")
 
-    // B. Trigger Tier 1: Die reaches 50.0°C (>= 50°C)
+    // B. Trigger Tier 1: Die reaches 40.0°C (>= 40°C)
     // Anti-spike dwell arms at t=1001 (holds Standby to reject 1-second transient spikes)
-    dec = engine.evaluate(thermalState: .nominal, dieC: 50.0, now: 1001)
+    dec = engine.evaluate(thermalState: .nominal, dieC: 40.0, now: 1001)
     assert(dec.tier.coolingTier == .standby && dec.tier.fanPercent == 0,
            "Expected Standby confirming wake at t=1001 (0s < 4s), got \(dec.tier.label)")
-    // After 5s sustained >= 50.0°C (elapsed 5s >= 4s dwell), steps up to Tier 1 (40% fan / .low)
-    dec = engine.evaluate(thermalState: .nominal, dieC: 50.0, now: 1006)
+    // After 5s sustained >= 40.0°C (elapsed 5s >= 4s dwell), steps up to Tier 1 (40% fan / .low)
+    dec = engine.evaluate(thermalState: .nominal, dieC: 40.0, now: 1006)
     assert(dec.tier.coolingTier == .tier1_low && dec.tier.fanPercent == 40 && dec.tier.mode == .low,
-           "Expected Tier 1 at 50°C after dwell, got \(dec.tier.label)")
-    print("  ✅ Step-Ladder Tier 1 Trigger: 50.0°C -> Confirmed after 4s dwell -> Step-Up to Tier 1 (40% fan / Low)")
+           "Expected Tier 1 at 40°C after dwell, got \(dec.tier.label)")
+    dec = engine.evaluate(thermalState: .nominal, dieC: 45.0, now: 1006.5)
+    assert(dec.tier.coolingTier == .tier1_low && dec.tier.fanPercent == 40 && dec.tier.mode == .low,
+           "Expected Tier 1 hold at 45°C, got \(dec.tier.label)")
+    print("  ✅ Step-Ladder Tier 1 Trigger: 40.0°C -> Confirmed after 4s dwell -> Step-Up to Tier 1 (40% fan / Low)")
 
-    // C. Asymmetric Hysteresis Hold Tier 1: Die drops to 47°C (>= 46°C release threshold) -> STILL HOLDS Tier 1!
+    // C. Asymmetric Hysteresis Hold Tier 1: Die drops to 38.5°C (>= 38°C release threshold) -> STILL HOLDS Tier 1!
     // No chattering loop!
-    dec = engine.evaluate(thermalState: .nominal, dieC: 47.0, now: 1007)
+    dec = engine.evaluate(thermalState: .nominal, dieC: 38.5, now: 1007)
     assert(dec.tier.coolingTier == .tier1_low && dec.tier.fanPercent == 40,
-           "Expected Tier 1 hold at 47°C (>= 46°C release), got \(dec.tier.label)")
-    print("  ✅ Step-Ladder Tier 1 Asymmetric Hold: 47°C (>= 46°C release) -> Faithfully holds 40% fan")
+           "Expected Tier 1 hold at 38.5°C (>= 38°C release), got \(dec.tier.label)")
+    print("  ✅ Step-Ladder Tier 1 Asymmetric Hold: 38.5°C (>= 38°C release) -> Faithfully holds 40% fan")
 
-    // D. Normal Step-Down Dwell Timing: Die gently cools from 46.5°C to 45.8°C (< 46.0°C release, dT/dt = -0.7°C/s > -1.0°C/s)
-    _ = engine.evaluate(thermalState: .nominal, dieC: 46.5, now: 1008)
-    dec = engine.evaluate(thermalState: .nominal, dieC: 45.8, now: 1009) // rate = -0.7°C/s -> normal 20s dwell armed!
+    // D. Normal Step-Down Dwell Timing: Die gently cools from 38.2°C to 37.5°C (< 38.0°C release, >= 36.0°C safety, dT/dt = -0.7°C/s > -1.0°C/s)
+    _ = engine.evaluate(thermalState: .nominal, dieC: 38.2, now: 1008)
+    dec = engine.evaluate(thermalState: .nominal, dieC: 37.5, now: 1009) // rate = -0.7°C/s -> normal 20s dwell armed!
     assert(dec.tier.coolingTier == .tier1_low, "Expected Tier 1 to hold during dwell at t=1009")
-    print("  ✅ Step-Ladder Step-Down Dwell Hold: 45.8°C at t=1009s -> Holds Tier 1 pending 20s dwell")
+    print("  ✅ Step-Ladder Step-Down Dwell Hold: 37.5°C at t=1009s -> Holds Tier 1 pending 20s dwell")
 
     // At t = 1019 (elapsed = 10s < 20s): STILL holds Tier 1!
-    dec = engine.evaluate(thermalState: .nominal, dieC: 45.8, now: 1019)
+    dec = engine.evaluate(thermalState: .nominal, dieC: 37.5, now: 1019)
     assert(dec.tier.coolingTier == .tier1_low, "Expected Tier 1 to hold at t=1019s (10s < 20s)")
     print("  ✅ Step-Ladder Dwell in-flight: 10s elapsed (< 20s) -> Fan stays smooth, no premature drop")
 
     // At t = 1030 (elapsed = 21s >= 20s): Dwell satisfied -> Transitions safely to Standby!
-    dec = engine.evaluate(thermalState: .nominal, dieC: 45.8, now: 1030)
+    dec = engine.evaluate(thermalState: .nominal, dieC: 37.5, now: 1030)
     assert(dec.tier.coolingTier == .standby && dec.tier.fanPercent == 0, "Expected Standby after 20s dwell")
     print("  ✅ Step-Ladder Dwell Complete: 21s elapsed (>= 20s) -> Smoothly steps down to Standby (0% fan)")
 
     // E. Immediate Multi-Tier Thermal Spike Jump:
-    // Die suddenly spikes from Standby to 72.0°C (heavy workload compilation) -> JUMPS DIRECTLY TO TIER 4 TURBO!
-    dec = engine.evaluate(thermalState: .nominal, dieC: 72.0, now: 1030)
+    // Die suddenly spikes from Standby to 58.0°C -> JUMPS DIRECTLY TO TIER 4 TURBO (100% Max)!
+    dec = engine.evaluate(thermalState: .nominal, dieC: 58.0, now: 1030)
     assert(dec.tier.coolingTier == .tier4_turbo && dec.tier.fanPercent == 100 && dec.tier.mode == .max,
-           "Expected immediate jump to Tier 4 Turbo at 72°C, got \(dec.tier.label)")
-    print("  ✅ Step-Ladder Spike Bypass: 41°C -> 72°C spike -> Instantly engages Tier 4 Turbo (100% fan / Max)")
+           "Expected immediate jump to Tier 4 Turbo at 58°C, got \(dec.tier.label)")
+    print("  ✅ Step-Ladder Spike Bypass: 37.5°C -> 58.0°C spike -> Instantly engages Tier 4 Turbo (100% fan / Max)")
 
-    // F. Asymmetric Hold Tier 4: Die drops to 67.0°C (>= 66°C release threshold) -> MUST HOLD TIER 4 TURBO!
-    dec = engine.evaluate(thermalState: .nominal, dieC: 67.0, now: 1035)
+    // F. Asymmetric Hold Tier 4: Die drops to 56.0°C (>= 55°C release threshold) -> MUST HOLD TIER 4 TURBO!
+    dec = engine.evaluate(thermalState: .nominal, dieC: 56.0, now: 1035)
     assert(dec.tier.coolingTier == .tier4_turbo && dec.tier.fanPercent == 100,
-           "Expected Tier 4 hold at 67°C (>= 66°C release), got \(dec.tier.label)")
-    print("  ✅ Step-Ladder Tier 4 Asymmetric Hold: 67.0°C (>= 66°C release) -> Holds Tier 4 (100% fan)")
+           "Expected Tier 4 hold at 56°C (>= 55°C release), got \(dec.tier.label)")
+    print("  ✅ Step-Ladder Tier 4 Asymmetric Hold: 56.0°C (>= 55°C release) -> Holds Tier 4 (100% fan)")
 
-    // G. Step-Down from Tier 4 to Tier 3: Die drops to 63.0°C (< 66°C release, >= 61°C)
+    // G. Step-Down from Tier 4 to Tier 3: Die drops to 51.0°C (< 55°C release, >= 49°C)
     // After 20s dwell, it settles into Tier 3 (80% fan / .medium)
-    _ = engine.evaluate(thermalState: .nominal, dieC: 63.0, now: 1040)
-    dec = engine.evaluate(thermalState: .nominal, dieC: 63.0, now: 1061)
+    _ = engine.evaluate(thermalState: .nominal, dieC: 51.0, now: 1040)
+    dec = engine.evaluate(thermalState: .nominal, dieC: 51.0, now: 1061)
     assert(dec.tier.coolingTier == .tier3_high && dec.tier.fanPercent == 80,
-           "Expected Tier 3 (80% fan) at 63°C after dwell, got \(dec.tier.label)")
-    print("  ✅ Step-Ladder Tier 4 -> Tier 3: 63.0°C (< 66°C) -> Settles into Tier 3 (80% fan)")
+           "Expected Tier 3 (80% fan) at 51°C after dwell, got \(dec.tier.label)")
+    print("  ✅ Step-Ladder Tier 4 -> Tier 3: 51.0°C (< 55°C) -> Settles into Tier 3 (80% fan)")
 
-    // H. Step-Down from Tier 3 to Tier 2: Die drops to 57.0°C (< 61°C release, >= 55°C)
-    _ = engine.evaluate(thermalState: .nominal, dieC: 57.0, now: 1070)
-    dec = engine.evaluate(thermalState: .nominal, dieC: 57.0, now: 1091)
+    // H. Step-Down from Tier 3 to Tier 2: Die drops to 47.0°C (< 49°C release, >= 43°C)
+    _ = engine.evaluate(thermalState: .nominal, dieC: 47.0, now: 1070)
+    dec = engine.evaluate(thermalState: .nominal, dieC: 47.0, now: 1091)
     assert(dec.tier.coolingTier == .tier2_med && dec.tier.fanPercent == 60,
-           "Expected Tier 2 (60% fan) at 57°C after dwell, got \(dec.tier.label)")
-    print("  ✅ Step-Ladder Tier 3 -> Tier 2: 57.0°C (< 61°C) -> Settles into Tier 2 (60% fan)")
+           "Expected Tier 2 (60% fan) at 47°C after dwell, got \(dec.tier.label)")
+    print("  ✅ Step-Ladder Tier 3 -> Tier 2: 47.0°C (< 49°C) -> Settles into Tier 2 (60% fan)")
 
     // I. Thermal Velocity Bypass (dT/dt <= -1.0°C/s):
-    // Die rapidly plunges from 57°C to 48°C in 2 seconds (rate = -4.5°C/s)
+    // Die rapidly plunges from 47°C to 41°C in 1.5 seconds (rate = -4.0°C/s)
     // Normal dwell of 20s is bypassed; fast dwell of 3s allows immediate step-down to prevent chassis overcooling!
-    _ = engine.evaluate(thermalState: .nominal, dieC: 57.0, now: 1100)
-    _ = engine.evaluate(thermalState: .nominal, dieC: 48.0, now: 1102) // Rapid drop detected!
-    dec = engine.evaluate(thermalState: .nominal, dieC: 48.0, now: 1106) // 4s elapsed >= 3s fast dwell
+    _ = engine.evaluate(thermalState: .nominal, dieC: 47.0, now: 1100)
+    _ = engine.evaluate(thermalState: .nominal, dieC: 41.0, now: 1101.5) // Rapid drop detected!
+    dec = engine.evaluate(thermalState: .nominal, dieC: 41.0, now: 1105.5) // 4s elapsed >= 3s fast dwell
     assert(dec.tier.coolingTier == .tier1_low && dec.tier.fanPercent == 40,
-           "Expected fast dwell bypass down to Tier 1 at 48°C, got \(dec.tier.label)")
-    print("  ✅ Thermal Velocity Bypass: Rapid cool (-4.5°C/s) -> Bypasses 20s dwell, steps down to Tier 1 in 3s")
+           "Expected fast dwell bypass down to Tier 1 at 41°C, got \(dec.tier.label)")
+    print("  ✅ Thermal Velocity Bypass: Rapid cool (-4.0°C/s) -> Bypasses 20s dwell, steps down to Tier 1 in 3s")
 
     // 6. Universal Condensation Safety Governor Tests (< 36°C Cutoff & >= 38°C Re-arm)
     print("\n🛡️ Testing Universal Condensation Safety Governor (< 36°C Cutoff & >= 38°C Re-Arm)...")
@@ -231,6 +234,25 @@ func runTests() {
     assert(studioHot.r == 255 && studioHot.g == 0 && studioHot.b == 0, "Expected red for Mac Studio at 86°C")
     print("  ✅ Mac Studio: 50°C -> Blue, 86°C -> Pure Red LED")
 
+    assert(RedMagicDriver.encodeLightPayload(effect: 4, color: RGB(r: 0, g: 100, b: 255), is5Pro: true) == [0x04, 0x00, 0x64, 0xFF],
+           "5 Pro blue LED must use [effect, R, G, B] wire order (never BGR [04 FF 64 00])")
+    assert(RedMagicDriver.encodeLightPayload(effect: 4, color: RGB(r: 255, g: 0, b: 0), is5Pro: true) == [0x04, 0xFF, 0x00, 0x00],
+           "5 Pro red LED must map to [0x04, 0xFF, 0x00, 0x00]")
+    assert(RedMagicDriver.encodeLightPayload(effect: 0, color: .black, is5Pro: true) == [0x04, 0x00, 0x00, 0x00],
+           "5 Pro LED off must map to steady black [0x04, 0x00, 0x00, 0x00]")
+    for model in ["MacBook Air", "MacBook Pro", "Mac Studio"] {
+        var temp = 35.0
+        while temp <= 95.0 {
+            let c = engine.heatColor(for: temp, macModel: model)
+            let maxCh = max(c.r, max(c.g, c.b))
+            let minCh = min(c.r, min(c.g, c.b))
+            assert(maxCh == 255 && minCh == 0,
+                   "Expected full-saturation HSV perimeter color for \(model) at \(temp)°C, got RGB(\(c.r), \(c.g), \(c.b))")
+            temp += 0.5
+        }
+    }
+    print("  ✅ REDMAGIC 5 Pro 0x1013 [effect,R,G,B] wire encoding & HSV perimeter sweep verified")
+
     // 9. Hardware Profile Telemetry & Multi-Brand Verification
     print("\n📡 Testing Multi-Brand Telemetry Capabilities...")
     assert(DeviceProfile.vcCooler6Pro.hasTelemetryStream, "REDMAGIC 6 Pro must have telemetry stream")
@@ -264,20 +286,23 @@ func runTests() {
     // 11. Deep Logical Audit Regressions
     print("\n🔬 Testing Deep Logical Audit Regressions (resetStandby, formatTemp, UIStyle, Flydigi Subzero)...")
 
-    // A. resetStandby() default must NOT latch Tier 1 at 38°C..49.9°C
+    // A. resetStandby() default must NOT latch Tier 1 at 38°C..39.9°C
     let resetEngine = AutopilotPolicy()
     resetEngine.setTier(.tier4_turbo)
     resetEngine.resetStandby() // Default argument!
-    let idleAfterReset = resetEngine.evaluate(thermalState: .nominal, dieC: 45.0, now: 4000)
+    let idleAfterReset = resetEngine.evaluate(thermalState: .nominal, dieC: 39.0, now: 4000)
     assert(idleAfterReset.tier.coolingTier == .standby && idleAfterReset.tier.fanPercent == 0,
-           "resetStandby() at 45°C must stay in Standby, got \(idleAfterReset.tier.label)")
+           "resetStandby() at 39°C must stay in Standby, got \(idleAfterReset.tier.label)")
     let rearmAfterReset = resetEngine.evaluate(thermalState: .nominal, dieC: 38.0, now: 4001)
     assert(rearmAfterReset.tier.coolingTier == .standby && rearmAfterReset.tier.fanPercent == 0,
            "resetStandby() at 38°C re-arm must stay in Standby, got \(rearmAfterReset.tier.label)")
-    let activeAfterReset = resetEngine.evaluate(thermalState: .nominal, dieC: 62.0, now: 4002)
+    let activeAfterReset = resetEngine.evaluate(thermalState: .nominal, dieC: 48.0, now: 4002)
     assert(activeAfterReset.tier.coolingTier == .tier2_med && activeAfterReset.tier.fanPercent == 60,
-           "resetStandby() followed by 62°C must jump immediately to Tier 2, got \(activeAfterReset.tier.label)")
-    print("  ✅ resetStandby() Default: Stays in Standby at 38°C/45°C (< 50°C) and jumps to Tier 2 at 62°C")
+           "resetStandby() followed by 48°C must jump immediately to Tier 2, got \(activeAfterReset.tier.label)")
+    let maxAfterReset = resetEngine.evaluate(thermalState: .nominal, dieC: 58.0, now: 4003)
+    assert(maxAfterReset.tier.coolingTier == .tier4_turbo && maxAfterReset.tier.fanPercent == 100,
+           "58°C must engage Tier 4 Turbo (100% Max), got \(maxAfterReset.tier.label)")
+    print("  ✅ resetStandby() Default: Stays in Standby at 38°C/39°C (< 40°C), jumps to Tier 2 at 48°C and Tier 4 Max at 58°C")
 
     // B. Unified ThermalState.tierFloor contract
     assert(ThermalState.nominal.tierFloor == .standby)
@@ -287,13 +312,15 @@ func runTests() {
     print("  ✅ ThermalState.tierFloor: Unified with CoolingTier (.standby / .tier2_med / .tier4_turbo)")
 
     // C. Temperature display floor isomorphism with Step-Ladder & Safety thresholds
-    assert(SystemInfo.formatTemp(49.7, unit: .celsius) == "49°C", "49.7°C must display as 49°C while < 50°C")
+    assert(SystemInfo.formatTemp(39.7, unit: .celsius) == "39°C", "39.7°C must display as 39°C while < 40°C")
+    assert(SystemInfo.formatTemp(40.0, unit: .celsius) == "40°C", "40.0°C must display as 40°C")
+    assert(SystemInfo.formatTemp(49.7, unit: .celsius) == "49°C", "49.7°C must display as 49°C")
     assert(SystemInfo.formatTemp(50.0, unit: .celsius) == "50°C", "50.0°C must display as 50°C")
     assert(SystemInfo.formatTemp(35.9, unit: .celsius) == "35°C", "35.9°C must display as 35°C while < 36°C")
     assert(SystemInfo.formatTemp(37.9, unit: .celsius) == "37°C", "37.9°C must display as 37°C while < 38°C")
     assert(SystemInfo.formatTemp(64.9, unit: .celsius) == "64°C", "64.9°C must display as 64°C")
     assert(SystemInfo.formatTemp(-2, unit: .celsius) == "-2°C", "-2°C integer must display as -2°C")
-    print("  ✅ SystemInfo.formatTemp: Exact integer floor alignment at 35.9°C, 37.9°C, 49.7°C, 50.0°C, 64.9°C")
+    print("  ✅ SystemInfo.formatTemp: Exact integer floor alignment at 35.9°C, 37.9°C, 39.7°C, 40.0°C, 64.9°C")
 
     // D. UIStyle.heatColor calibrated per Mac family
     assert(UIStyle.heatColor(65.0, macModel: "MacBook Air") != .systemYellow, "Air 65.0°C must still be Blue")
@@ -436,6 +463,10 @@ func runTests() {
         [0x05, 0x07, 0x00, 0x00, 0x00],
         [0x06, 0x05, 0x00, 0x00, 0x04, 0x01]
     ])
+    assert(br64Driver.coolingCommands(mode: .medium, fanPercent: 65) == [
+        [0x05, 0x07, 0x00, 0x00, 0x00],
+        [0x06, 0x05, 0x00, 0x00, 0x04, 0x03]
+    ])
     assert(br64Driver.coolingCommands(mode: .medium, fanPercent: 75) == [
         [0x05, 0x07, 0x00, 0x00, 0x00],
         [0x06, 0x05, 0x00, 0x00, 0x04, 0x04]
@@ -446,8 +477,9 @@ func runTests() {
     ])
     assert(br64Driver.coolingCommands(mode: .max, fanPercent: 100) == [
         [0x05, 0x07, 0x00, 0x00, 0x00],
-        [0x06, 0x05, 0x00, 0x00, 0x01, 0x00]
+        [0x06, 0x05, 0x00, 0x00, 0x04, 0x05]
     ])
+    assert(br64Driver.br64WorkModeCommand(.overclock) == [0x06, 0x05, 0x00, 0x00, 0x01, 0x00])
     assert(bs5ProDriver.coolingCommands(mode: .max, fanPercent: 100) == [
         [0x05, 0x07, 0x00, 0x00, 0x00],
         [0x06, 0x05, 0x00, 0x00, 0x04, 0x05]
@@ -483,10 +515,10 @@ func runTests() {
     } else {
         assertionFailure("Expected BR64 telemetry packet to decode cleanly even with non-0x89 header byte")
     }
-    assert(br64Driver.coolingCommands(mode: .max, fanPercent: 100)[1] == [0x06, 0x05, 0x00, 0x00, 0x01, 0x00])
+    assert(br64Driver.coolingCommands(mode: .max, fanPercent: 100)[1] == [0x06, 0x05, 0x00, 0x00, 0x04, 0x05])
 
     _ = br64Driver.parseUpdate([0x0B, 0x06, 0x20, 0x00, 0x02, 0x24, 0x10, 0x0E, 0x1E, 0x0C, 0x01]) // 30W (tier 12)
-    assert(br64Driver.coolingCommands(mode: .max, fanPercent: 100)[1] == [0x06, 0x05, 0x00, 0x00, 0x01, 0x00])
+    assert(br64Driver.coolingCommands(mode: .max, fanPercent: 100)[1] == [0x06, 0x05, 0x00, 0x00, 0x04, 0x04])
     assert(br64Driver.coolingCommands(mode: .max, fanPercent: 90)[1] == [0x06, 0x05, 0x00, 0x00, 0x04, 0x04])
 
     _ = br64Driver.parseUpdate([0x0B, 0x06, 0x20, 0x00, 0x06, 0x22, 0xE8, 0x03, 0x14, 0x0A, 0x01]) // <30W (tier 10)
@@ -494,6 +526,10 @@ func runTests() {
 
     _ = br64Driver.parseUpdate([0x0B, 0x06, 0x20, 0x00, 0x0A, 0x20, 0xE8, 0x03, 0x0A, 0x05, 0x01]) // 5V (tier 5)
     assert(br64Driver.coolingCommands(mode: .max, fanPercent: 100)[1] == [0x06, 0x05, 0x00, 0x00, 0x04, 0x01])
+
+    _ = br64Driver.parseUpdate([0x0B, 0x06, 0x20, 0x00, 0x10, 0x28, 0x00, 0x00, 0x19, 0x00, 0x01]) // transient tier 0 on wake
+    assert(br64Driver.br64MaxCustomGear(forInputVoltsTier: 0) == 5, "Transient vinTier=0 on wake must not downgrade gear")
+    assert(br64Driver.br64AllowsOverclock(forInputVoltsTier: 0), "Transient vinTier=0 on wake must not block Overclock")
 
     // Write ACKs (`0x00`) must return `.none`, while query reports (`0x08`) update state
     assert(br64Driver.parseUpdate([0x06, 0x05, 0x00, 0x00, 0x01, 0x00]) == .none)
@@ -504,6 +540,18 @@ func runTests() {
     assert(br64Driver.reportedWorkMode == .silent)
     assert(br64Driver.parseUpdate([0x05, 0x07, 0x08, 0x00, 0x01]) == .mode(.off))
 
+    // Low-TEC capability & query vs ACK decoding (BR64 only)
+    assert(br64Driver.supportsLowTec, "BR64 must expose hardware Low-TEC control")
+    assert(!bs5ProDriver.supportsLowTec, "BR52/5 Pro should not expose BR64 Low-TEC toggle")
+    assert(!(DeviceProfile.magcooler5Pro.makeDriver().supportsLowTec), "REDMAGIC 5 Pro must not expose Low-TEC toggle")
+    assert(br64Driver.parseUpdate([0x85, 0x06, 0x00, 0x00, 0x01]) == .none, "Low-TEC write ACK must return .none")
+    assert(br64Driver.parseUpdate([0x85, 0x06, 0x08, 0x00, 0x01]) == .lowTec(true))
+    assert(br64Driver.reportedLowTecEnabled == true)
+    assert(br64Driver.parseUpdate([0x85, 0x06, 0x08, 0x00, 0x00]) == .lowTec(false))
+    assert(br64Driver.reportedLowTecEnabled == false)
+    assert(br64Driver.parseUpdate([0x86, 0x06, 0x18, 0x00, 0x01, 0xE7]) == .lowTec(true))
+    assert(br64Driver.parseUpdate([0x86, 0x06, 0x18, 0x00, 0x00, 0xE7]) == .lowTec(false))
+
     // CoolerPanelView telemetry formatting & PD insufficient-power note
     let br64UiTelem = CoolerTelemetry(coldC: -2, hotC: 40, ambientC: 0, fanRPM: 5000, watts: 40, inputVoltsTier: 15)
     assert(CoolerPanelView.formatTelemetry(br64UiTelem) == "Frio -2°C / Hot 40°C · 5000 RPM · 40W")
@@ -512,6 +560,34 @@ func runTests() {
     assert(CoolerPanelView.Note.insufficientPower.text.contains("30W"))
 
     print("  ✅ Black Shark 6 Max (BR64): Profile, A0A0 v2 commands, LED modes, PD capping & telemetry verified")
+
+    // L. Legacy UUID migration one-shot & Black Shark discovery robustness
+    let testSuiteName = "com.smartcooler.test.migration.\(UUID().uuidString)"
+    let legacySuiteName = "com.smartcooler.test.legacy.\(UUID().uuidString)"
+    let testDefaults = UserDefaults(suiteName: testSuiteName)!
+    let legacyDefaults = UserDefaults(suiteName: legacySuiteName)!
+    defer {
+        testDefaults.removePersistentDomain(forName: testSuiteName)
+        legacyDefaults.removePersistentDomain(forName: legacySuiteName)
+    }
+    legacyDefaults.set("E145F97F-D58D-80B8-0BBF-954EAFA1183E", forKey: Config.Key.preferredDevice)
+    CoolerBLEManager.migrateLegacyPreferredDeviceIfNeeded(defaults: testDefaults, legacyDefaults: legacyDefaults)
+    assert(testDefaults.string(forKey: Config.Key.preferredDevice) == "E145F97F-D58D-80B8-0BBF-954EAFA1183E",
+           "First launch should migrate legacy PreferredDeviceUUID once")
+    // Simulates "Change Device" removing PreferredDeviceUUID: legacy must NEVER resurrect it
+    testDefaults.removeObject(forKey: Config.Key.preferredDevice)
+    CoolerBLEManager.migrateLegacyPreferredDeviceIfNeeded(defaults: testDefaults, legacyDefaults: legacyDefaults)
+    assert(testDefaults.string(forKey: Config.Key.preferredDevice) == nil,
+           "Legacy PreferredDeviceUUID must never resurrect after Change Device forgets the device")
+
+    // Short 16-bit A0A0 service UUID, unnamed Black Shark mfg data, and BR52 name matching
+    assert(DeviceProfile.matching(deviceName: "BR52-Cooler")?.id == "bs-magcooler-5pro")
+    assert(DeviceProfile.matching(deviceName: "Black Shark BR64")?.id == "bs-magcooler-6max")
+    assert(DeviceProfile.matching(deviceName: "",
+                                  advertisementData: [CBAdvertisementDataServiceUUIDsKey: [CBUUID(string: "A0A0")]])?.brand == "Black Shark")
+    assert(DeviceProfile.matching(deviceName: "",
+                                  advertisementData: [CBAdvertisementDataManufacturerDataKey: Data([0x8F, 0x03, 0x00])])?.brand == "Black Shark")
+    print("  ✅ Change Device Rescan & Black Shark Discovery: One-shot legacy migration + A0A0/BR52/unnamed matching verified")
 
     print("\n🎉 ALL TESTS PASSED! Deterministic Step-Ladder, Asymmetric Hysteresis, Dwell & Velocity Bypass, Universal Condensation Safety Governor & Multi-Brand Isolation verified.")
 }

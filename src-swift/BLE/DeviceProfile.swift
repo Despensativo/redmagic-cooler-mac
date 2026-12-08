@@ -107,17 +107,23 @@ struct DeviceProfile: Equatable {
             if services.contains(CBUUID(string: "0000FEE7-0000-1000-8000-00805F9B34FB")) {
                 return lower.contains("45") ? .onePlus45WLiquidCooler : .onePlus27WCooler
             }
-            if services.contains(CBUUID(string: "0000A0A0-3C17-D293-8E48-14FE2E4DA212")) {
+            if services.contains(where: {
+                $0 == CBUUID(string: "0000A0A0-3C17-D293-8E48-14FE2E4DA212")
+                    || $0 == CBUUID(string: "A0A0")
+                    || $0.uuidString.lowercased().contains("a0a0")
+            }) {
                 return matchBlackShark(lower)
             }
         }
 
         // 3. Brand disambiguation by name (must run before REDMAGIC's generic "magcooler 6" / "cooler 6")
         if lower.contains("black shark") || lower.contains("blackshark")
+            || lower.contains("shark cooler") || lower.contains("shark arsenal")
             || lower.contains("bs ") || lower.hasPrefix("bs")
             || lower.contains("fun cooler") || lower.contains("funcooler")
             || lower.contains("6max") || lower.contains("6 max")
-            || lower.contains("br42") || lower.contains("br64") {
+            || lower.contains("br42") || lower.contains("br52")
+            || lower.contains("br64") || lower.contains("br40") || lower.contains("br32") {
             return matchBlackShark(lower)
         }
 
@@ -174,7 +180,7 @@ struct DeviceProfile: Equatable {
         if lower.contains("6") || lower.contains("br64") {
             return .blackSharkMagCooler6Max
         }
-        if lower.contains("5") || lower.contains("br42") {
+        if lower.contains("5") || lower.contains("br42") || lower.contains("br52") {
             return .blackSharkMagCooler5Pro
         }
         if lower.contains("4") || lower.contains("br40") || lower.contains("br32") {
@@ -189,7 +195,7 @@ struct DeviceProfile: Equatable {
     /// rather than thinking the app is broken.
     static let vendorHints = [
         "redmagic", "red magic", "magcooler", "magic cooler", "rm cooler", "vc cooler", "nubia",
-        "black shark", "blackshark", "funcooler", "fun cooler", "magcooler 4", "magcooler 5", "magcooler 6max", "br64",
+        "black shark", "blackshark", "shark cooler", "shark arsenal", "funcooler", "fun cooler", "magcooler 4", "magcooler 5", "magcooler 6max", "6max", "br42", "br52", "br64",
         "flydigi", "feizhi", "b6x", "b7x", "b8x",
         "iqoo", "ira2", "vivo cooler",
         "oneplus", "oppo cooler", "supervooc",

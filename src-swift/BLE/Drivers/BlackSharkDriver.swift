@@ -45,9 +45,14 @@ final class BlackSharkDriver: CoolerDriver {
     private weak var peripheral: CBPeripheral?
     private var lastAppliedCommands: [[UInt8]]?
     private var lastLightingModeByte: UInt8?
+    private var lastLoggedTelemetryKey: String?
+    private var lastLoggedTelemetryTime: TimeInterval = 0
     private(set) var latestInputVoltsTier: Int?
     private(set) var reportedWorkMode: BR64WorkMode?
     private(set) var reportedWorkGear: UInt8?
+    private(set) var reportedLowTecEnabled: Bool?
+
+    var supportsLowTec: Bool { is6Max }
 
     private var is5Pro: Bool {
         profile.id.contains("5pro") || profile.modelName.contains("5 Pro")
@@ -70,8 +75,18 @@ final class BlackSharkDriver: CoolerDriver {
         self.peripheral = peripheral
     }
 
+    private var preferredWriteType: CBCharacteristicWriteType {
+        guard let writeChar else { return .withoutResponse }
+        return writeChar.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+    }
+
     func didDiscoverCharacteristics(characteristics: [CBUUID: CBCharacteristic], peripheral: CBPeripheral) {
         self.peripheral = peripheral
+        let propsSummary = characteristics
+            .map { "\($0.key.uuidString.lowercased()):0x\(String(format: "%02X", $0.value.properties.rawValue))" }
+            .sorted()
+            .joined(separator: ", ")
+        EventLogger.record("BLACKSHARK — discovered chars [\(propsSummary)] for \(profile.modelName)")
         for (uuid, char) in characteristics {
             let str = uuid.uuidString.lowercased()
             if uuid == writeCharacteristicUUID || uuid == Self.sigWriteCharacteristicUUID || str.contains("a001") {
@@ -114,13 +129,17 @@ final class BlackSharkDriver: CoolerDriver {
         initQueryWorkItems.forEach { $0.cancel() }
         initQueryWorkItems.removeAll()
 
-        for (idx, cmd) in br64InitialQueryCommands().enumerated() {
+        let queries = [[0x05, 0x06, 0x20, 0x00, 0x00]] + br64InitialQueryCommands() + [
+            [0x05, 0x06, 0x08, 0x00, 0x00], // getLowTecStatusCmd
+            [0x05, 0x06, 0x18, 0x00, 0x00], // getLowTecTemperatureCmd
+        ]
+        for (idx, cmd) in queries.enumerated() {
             let work = DispatchWorkItem { [weak self, weak peripheral] in
                 guard let self, let peripheral, let writeChar = self.writeChar else { return }
-                peripheral.writeValue(Data(cmd), for: writeChar, type: .withoutResponse)
+                peripheral.writeValue(Data(cmd), for: writeChar, type: self.preferredWriteType)
             }
             initQueryWorkItems.append(work)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12 + Double(idx) * 0.06, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30 + Double(idx) * 0.08, execute: work)
         }
     }
 
@@ -147,9 +166,27 @@ final class BlackSharkDriver: CoolerDriver {
         return [0x05, 0x06, 0x10, 0x00, UInt8(bitPattern: Int8(clamped))]
     }
 
+    func setLowTec(enabled: Bool, peripheral: CBPeripheral) {
+        guard is6Max, let writeChar else { return }
+        let cmd = br64LowTecStatusCommand(enabled: enabled)
+        let hexStr = cmd.map { String(format: "%02X", $0) }.joined(separator: " ")
+        EventLogger.record("BLACKSHARK — writing low-TEC \(enabled ? "ON" : "OFF") [\(hexStr)]")
+        reportedLowTecEnabled = enabled
+        peripheral.writeValue(Data(cmd), for: writeChar, type: preferredWriteType)
+
+        // Confirm hardware state right after the write settles.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self, weak peripheral] in
+            guard let self, let peripheral, let writeChar = self.writeChar else { return }
+            peripheral.writeValue(Data([0x05, 0x06, 0x08, 0x00, 0x00]),
+                                  for: writeChar,
+                                  type: self.preferredWriteType)
+        }
+    }
+
     /// Maximum custom gear allowed by BR64 firmware based on `bytes[9]` USB-PD voltage tier.
+    /// Ignores `0`, which the MCU transiently reports in its very first wake frame before PD settles.
     func br64MaxCustomGear(forInputVoltsTier tier: Int?) -> UInt8 {
-        guard let tier else { return 5 }
+        guard let tier, tier > 0 else { return 5 }
         if tier >= 15 { return 5 }
         if tier >= 12 { return 4 }
         if tier >= 9  { return 3 }
@@ -158,7 +195,7 @@ final class BlackSharkDriver: CoolerDriver {
 
     /// Whether BR64 firmware permits Overclock (`0x01 0x00`) at the reported USB-PD tier (`>= 12`, i.e. 30W+).
     func br64AllowsOverclock(forInputVoltsTier tier: Int?) -> Bool {
-        guard let tier else { return true }
+        guard let tier, tier > 0 else { return true }
         return tier >= 12
     }
 
@@ -167,7 +204,7 @@ final class BlackSharkDriver: CoolerDriver {
         switch mode.zone {
         case .off:    return 1
         case .low:    return (targetSpeed > 50) ? 2 : 1
-        case .medium: return (targetSpeed > 60) ? 4 : 3
+        case .medium: return (targetSpeed >= 75) ? 4 : 3
         case .max:    return 5 // Gear 5: peak 35W on 5 Pro / 40W on 6 Max
         }
     }
@@ -181,12 +218,9 @@ final class BlackSharkDriver: CoolerDriver {
                 return [br64TableModeCommand(enabled: true)]
             }
             if is6Max {
-                if mode == .max && targetSpeed >= 95 && br64AllowsOverclock(forInputVoltsTier: latestInputVoltsTier) {
-                    return [
-                        br64TableModeCommand(enabled: false),
-                        br64WorkModeCommand(.overclock, gear: 0)
-                    ]
-                }
+                // Hardware-verified on BR64 FW 1.1.9: Custom Gear 5 (`0x04 0x05`) delivers
+                // the full 40W (`0x28`, ~5700 RPM) peak, whereas the Overclock preset (`0x01 0x00`)
+                // stays capped at ~25W (`0x19`). Cap custom gear by negotiated USB-PD tier.
                 let rawGear = v2Intensity(for: mode, fanPercent: targetSpeed)
                 let cappedGear = min(rawGear, br64MaxCustomGear(forInputVoltsTier: latestInputVoltsTier))
                 return [
@@ -279,7 +313,7 @@ final class BlackSharkDriver: CoolerDriver {
 
     private func pollTelemetry() {
         guard let peripheral, let writeChar else { return }
-        peripheral.writeValue(Data(telemetryPollCommand()), for: writeChar, type: .withoutResponse)
+        peripheral.writeValue(Data(telemetryPollCommand()), for: writeChar, type: preferredWriteType)
     }
 
     private var desiredMode: CoolingMode?
@@ -298,6 +332,10 @@ final class BlackSharkDriver: CoolerDriver {
 
     private func writeCoolingFrames(_ frames: [[UInt8]], writeChar: CBCharacteristic, peripheral: CBPeripheral) {
         lastAppliedCommands = frames
+        let summary = frames.map { frame in
+            frame.map { String(format: "%02X", $0) }.joined(separator: " ")
+        }.joined(separator: " | ")
+        EventLogger.record("BLACKSHARK — writing cooling [\(summary)] (vinTier=\(latestInputVoltsTier.map(String.init) ?? "nil"))")
 
         // Cancel any in-flight deferred command so a rapid off-command cannot be
         // overwritten 50ms later by an earlier power-on write.
@@ -305,13 +343,21 @@ final class BlackSharkDriver: CoolerDriver {
         pendingWorkItem = nil
 
         guard let first = frames.first else { return }
-        peripheral.writeValue(Data(first), for: writeChar, type: .withoutResponse)
+        peripheral.writeValue(Data(first), for: writeChar, type: preferredWriteType)
 
         if frames.count > 1 {
             let second = Data(frames[1])
             let work = DispatchWorkItem { [weak self, weak peripheral] in
                 guard let self, let peripheral, let writeChar = self.writeChar else { return }
-                peripheral.writeValue(second, for: writeChar, type: .withoutResponse)
+                peripheral.writeValue(second, for: writeChar, type: self.preferredWriteType)
+                if self.is6Max {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak peripheral] in
+                        guard let self, let peripheral, let writeChar = self.writeChar else { return }
+                        peripheral.writeValue(Data([0x05, 0x05, 0x08, 0x00, 0x00]),
+                                              for: writeChar,
+                                              type: self.preferredWriteType)
+                    }
+                }
             }
             pendingWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
@@ -340,21 +386,21 @@ final class BlackSharkDriver: CoolerDriver {
             let paramFrame = Data(v2LightParamFrame(effect: effect, color: color))
             if lastLightingModeByte != targetModeByte {
                 lastLightingModeByte = targetModeByte
-                peripheral.writeValue(Data(v2LightModeCommand(enabled: effect != 0)), for: writeChar, type: .withoutResponse)
+                peripheral.writeValue(Data(v2LightModeCommand(enabled: effect != 0)), for: writeChar, type: preferredWriteType)
                 if effect != 0 {
                     let work = DispatchWorkItem { [weak self, weak peripheral] in
                         guard let self, let peripheral, let writeChar = self.writeChar else { return }
-                        peripheral.writeValue(paramFrame, for: writeChar, type: .withoutResponse)
+                        peripheral.writeValue(paramFrame, for: writeChar, type: self.preferredWriteType)
                     }
                     pendingLightWorkItem = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
                 }
             } else if effect != 0 {
-                peripheral.writeValue(paramFrame, for: writeChar, type: .withoutResponse)
+                peripheral.writeValue(paramFrame, for: writeChar, type: preferredWriteType)
             }
         } else if is5Pro {
             // 16-byte frame for 5 Pro
-            peripheral.writeValue(Data(v2LightParamFrame(effect: effect, color: color)), for: writeChar, type: .withoutResponse)
+            peripheral.writeValue(Data(v2LightParamFrame(effect: effect, color: color)), for: writeChar, type: preferredWriteType)
         } else {
             // 47-byte frame for 4 Pro
             var bytes = [UInt8](repeating: 0, count: 47)
@@ -369,7 +415,7 @@ final class BlackSharkDriver: CoolerDriver {
             bytes[11] = r
             bytes[12] = g
             bytes[13] = b
-            peripheral.writeValue(Data(bytes), for: writeChar, type: .withoutResponse)
+            peripheral.writeValue(Data(bytes), for: writeChar, type: preferredWriteType)
         }
     }
 
@@ -428,6 +474,11 @@ final class BlackSharkDriver: CoolerDriver {
             if bytes[1] == 0x07 && bytes[2] == 0x08 && bytes.count >= 5 {
                 return bytes[4] == 0x01 ? .mode(.off) : .none
             }
+            if bytes[1] == 0x06 && (bytes[2] == 0x08 || bytes[2] == 0x18) && bytes.count >= 5 {
+                let enabled = (bytes[4] == 0x01)
+                reportedLowTecEnabled = enabled
+                return .lowTec(enabled)
+            }
         }
 
         // 3. MagCooler 4 Pro Telemetry frame (06 00)
@@ -459,9 +510,22 @@ final class BlackSharkDriver: CoolerDriver {
             || characteristic.uuid == Self.sigReadCharacteristicUUID
             || characteristic.uuid.uuidString.lowercased().contains("a002")
         guard isReadChar, let data = characteristic.value else { return .none }
-        let update = parseUpdate([UInt8](data))
-        if case .telemetry = update {
+        let rawBytes = [UInt8](data)
+        let update = parseUpdate(rawBytes)
+        let hexStr = rawBytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+        if case .telemetry(let telem) = update {
+            let now = Date().timeIntervalSince1970
+            let key = "\(telem.watts ?? -1)|\(telem.inputVoltsTier ?? -1)|\(telem.coldC)|\(telem.hotC)|\(telem.fanRPM ?? -1)"
+            if lastLoggedTelemetryKey == nil
+                || (telem.watts.map(String.init) != lastLoggedTelemetryKey?.split(separator: "|").first.map(String.init))
+                || (now - lastLoggedTelemetryTime >= 15.0 && key != lastLoggedTelemetryKey) {
+                lastLoggedTelemetryKey = key
+                lastLoggedTelemetryTime = now
+                EventLogger.record("BLACKSHARK — telemetry [\(rawBytes.count)B]: \(hexStr) -> cold=\(telem.coldC)°C hot=\(telem.hotC)°C rpm=\(telem.fanRPM ?? 0) watts=\(telem.watts.map(String.init) ?? "nil")W vinTier=\(telem.inputVoltsTier.map(String.init) ?? "nil")")
+            }
             reapplyDesiredCoolingIfNeeded(peripheral: peripheral)
+        } else {
+            EventLogger.record("BLACKSHARK — rx [\(rawBytes.count)B]: \(hexStr)")
         }
         return update
     }
@@ -479,9 +543,12 @@ final class BlackSharkDriver: CoolerDriver {
         desiredFanPercent = nil
         lastAppliedCommands = nil
         lastLightingModeByte = nil
+        lastLoggedTelemetryKey = nil
+        lastLoggedTelemetryTime = 0
         latestInputVoltsTier = nil
         reportedWorkMode = nil
         reportedWorkGear = nil
+        reportedLowTecEnabled = nil
         writeChar = nil
         readChar = nil
         peripheral = nil

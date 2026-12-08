@@ -41,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var turboStatus: TurboStatusView!
     var coolingSlider: CoolingSliderView!
     var manualTimerRow: ManualTimerView!
+    var lowTecToggle: LowTecToggleView!
     var effectPicker: LedEffectPickerView!
     var breathToggle: BreathStyleToggleView!
     var colorPicker: HueSpectrumPickerView!
@@ -100,6 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var isSwitching = false
     private var switchingTimer: Timer?
     private var pendingLedWorkItem: DispatchWorkItem?
+    private var pendingLedFollowUpWorkItem: DispatchWorkItem?
 
     /// An update is downloading or being swapped in. The menu locks down for
     /// the duration: the app is about to be replaced and relaunched, and a
@@ -187,7 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        EventLogger.record("app start — mode=\(appMode.rawValue) ladder=50/60/65/70°C safety=<36°C")
+        EventLogger.record("app start — mode=\(appMode.rawValue) ladder=40/46/52/58°C safety=<36°C")
         refresh()
 
         // The friendly Mac name needs system_profiler, which is far too slow to
@@ -431,8 +433,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Invalidates LED cache and schedules a clean re-assertion after BLE mode/fan writes settle.
     /// This cures hardware firmware resets that revert the LED to default red on mode switches.
-    func scheduleLedReassertion(delay: TimeInterval = 0.45) {
+    func scheduleLedReassertion(delay: TimeInterval = 0.50) {
         pendingLedWorkItem?.cancel()
+        pendingLedFollowUpWorkItem?.cancel()
         led.invalidateCache()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -441,6 +444,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         pendingLedWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+
+        let followUp = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingLedFollowUpWorkItem = nil
+            if self.ble.isConnected && self.pendingLedWorkItem == nil {
+                self.led.reapply(dieC: self.thermal.dieTemperatureC, autopilot: self.autopilot)
+            }
+        }
+        pendingLedFollowUpWorkItem = followUp
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.70, execute: followUp)
     }
 
     // ── Sleep / Wake Lifecycle ───────────────────────────────────────────────

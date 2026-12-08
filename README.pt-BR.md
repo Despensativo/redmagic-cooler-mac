@@ -66,11 +66,11 @@ Coolers comuns de celular de **10W a 15W** não têm potência de bombeamento de
 
 ### 🧠 Piloto Automático Step-Ladder em 4 Estágios (v3.1)
 - **Projetado para Apple Silicon:** Substitui curvas contínuas imprevisíveis por 4 estágios determinísticos calibrados para o comportamento térmico dos chips M1–M4:
-  - **Standby (< 50°C):** Ventoinha a 0% / TEC 0W em repouso e navegação leve.
-  - **Tier 1 — Quiet (≥ 50°C):** 40% ventoinha (`.low`) com liberação abaixo de 42°C.
-  - **Tier 2 — Balanced (≥ 60°C):** 60% ventoinha (`.medium`) com liberação abaixo de 55°C.
-  - **Tier 3 — Boost (≥ 65°C):** 80% ventoinha (`.medium`) com liberação abaixo de 61°C.
-  - **Tier 4 — Turbo (≥ 70°C):** 100% ventoinha (`.max`) com liberação abaixo de 66°C para máxima sustentação térmica.
+  - **Standby (< 40°C):** Ventoinha a 0% / TEC 0W em repouso e navegação leve.
+  - **Tier 1 — Quiet (≥ 40°C):** 40% ventoinha (`.low`) com liberação abaixo de 38°C.
+  - **Tier 2 — Balanced (≥ 46°C):** 60% ventoinha (`.medium`) com liberação abaixo de 43°C.
+  - **Tier 3 — Boost (≥ 52°C):** 80% ventoinha (`.medium`) com liberação abaixo de 49°C.
+  - **Tier 4 — Turbo (≥ 58°C):** 100% ventoinha (`.max`) com liberação abaixo de 55°C para máxima sustentação térmica.
 - **Histerese Assimétrica e Dwell Dinâmico:** Subida imediata em picos de compilação/render; amortecimento de 20s para reduções de velocidade protegendo a pastilha semicondutora, com bypass rápido em 3s se houver queda térmica brusca ($dT/dt \le -3^\circ\text{C/s}$).
 
 ### ❄️ Governador de Segurança Universal contra Condensação

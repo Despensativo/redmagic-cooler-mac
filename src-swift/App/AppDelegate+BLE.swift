@@ -53,8 +53,20 @@ extension AppDelegate: CoolerBLEManagerDelegate {
             turnOffOnConnect = false
             autopilot.resetStandby(isStandby: true)
         }
-        EventLogger.record("connected — syncing \(appMode.rawValue) mode to hardware")
-        syncHardwareToActiveMode(force: true)
+        if ble.supportsLowTec {
+            // Let BR64 finish its initial hardware state queries (0x06 0x20, 0x05 0x08,
+            // 0x07 0x08, 0x06 0x08) after CCCD settles before overwriting the work mode,
+            // so PD voltage tier and current hardware mode/gear are captured cleanly first.
+            EventLogger.record("connected — deferring \(appMode.rawValue) sync 1.00s for BR64 initial state readback")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.00) { [weak self] in
+                guard let self, self.ble.isConnected else { return }
+                EventLogger.record("connected — syncing \(self.appMode.rawValue) mode to hardware")
+                self.syncHardwareToActiveMode(force: true)
+            }
+        } else {
+            EventLogger.record("connected — syncing \(appMode.rawValue) mode to hardware")
+            syncHardwareToActiveMode(force: true)
+        }
 
         // The cooler forgets its light state across a disconnect. Re-push it
         // again once the link has fully settled — writes sent immediately after
