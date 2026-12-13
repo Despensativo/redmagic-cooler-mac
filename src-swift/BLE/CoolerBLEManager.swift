@@ -61,6 +61,31 @@ final class CoolerBLEManager: NSObject {
         let lowTecEnabled: Bool?
         let mountAttached: Bool?
         let supportsLowTec: Bool
+        let supportsNativeOverclock: Bool
+
+        init(id: UUID,
+             name: String,
+             profile: DeviceProfile,
+             phase: ConnectionPhase,
+             mode: CoolingMode,
+             fanPercent: UInt8,
+             telemetry: CoolerTelemetry?,
+             lowTecEnabled: Bool?,
+             mountAttached: Bool?,
+             supportsLowTec: Bool,
+             supportsNativeOverclock: Bool = false) {
+            self.id = id
+            self.name = name
+            self.profile = profile
+            self.phase = phase
+            self.mode = mode
+            self.fanPercent = fanPercent
+            self.telemetry = telemetry
+            self.lowTecEnabled = lowTecEnabled
+            self.mountAttached = mountAttached
+            self.supportsLowTec = supportsLowTec
+            self.supportsNativeOverclock = supportsNativeOverclock
+        }
 
         var isConnected: Bool { phase.isConnected }
     }
@@ -133,7 +158,8 @@ final class CoolerBLEManager: NSObject {
                 telemetry: telemetry,
                 lowTecEnabled: lowTecEnabled,
                 mountAttached: mountAttached,
-                supportsLowTec: driver.supportsLowTec
+                supportsLowTec: driver.supportsLowTec,
+                supportsNativeOverclock: driver.supportsNativeOverclock
             )
         }
     }
@@ -212,6 +238,11 @@ final class CoolerBLEManager: NSObject {
     /// Whether at least one connected cooler supports hardware Low-TEC (anti-freeze) control.
     var supportsLowTec: Bool {
         sessions.values.contains { $0.phase.isConnected && $0.driver.supportsLowTec }
+    }
+
+    /// Whether at least one connected cooler supports a native firmware Overclock preset (Black Shark 6 Max).
+    var supportsNativeOverclock: Bool {
+        sessions.values.contains { $0.phase.isConnected && $0.driver.supportsNativeOverclock }
     }
 
     /// Last confirmed or commanded Low-TEC state across Low-TEC-capable connected coolers.
@@ -876,6 +907,15 @@ final class CoolerBLEManager: NSObject {
         session.driver.setLight(effect: effect, color: color, peripheral: session.peripheral)
     }
 
+    /// Configures whether Turbo (`.max / 100%`) uses the device's native firmware Overclock preset
+    /// (e.g. Black Shark 6 Max `0x01 0x00`) instead of manual peak gear (`0x04 0x05`).
+    func setPreferNativeOverclock(_ enabled: Bool, forCoolerId coolerId: UUID? = nil) {
+        for session in orderedSessions where session.driver.supportsNativeOverclock {
+            if let coolerId, session.id != coolerId { continue }
+            session.driver.setPreferNativeOverclock(enabled)
+        }
+    }
+
     /// Toggles hardware Low-TEC (anti-freeze) protection on all supporting coolers,
     /// or on a single cooler when `coolerId` is specified.
     func setLowTec(enabled: Bool, forCoolerId coolerId: UUID? = nil) {
@@ -1205,6 +1245,15 @@ extension CoolerBLEManager: CBPeripheralDelegate {
         case .telemetry(let telemetry):
             session.telemetry = telemetry
             delegate?.bleManager(self, didReceive: primaryTelemetry ?? telemetry)
+
+        case .modeWithTelemetry(let newMode, let telemetry):
+            session.mode = newMode
+            if connectedCount <= 1 || session.id == sessionOrder.first {
+                self.mode = newMode
+            }
+            session.telemetry = telemetry
+            delegate?.bleManager(self, didReceive: primaryTelemetry ?? telemetry)
+            delegate?.bleManagerDidChangeSettings(self)
 
         case .lowTec(let enabled):
             session.lowTecEnabled = enabled

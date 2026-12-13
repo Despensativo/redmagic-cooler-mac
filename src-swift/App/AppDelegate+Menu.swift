@@ -15,6 +15,7 @@ struct MenuRows {
     let coolingHeader: NSMenuItem
     let modeSwitch: NSMenuItem
     let autoOptions: NSMenuItem
+    let turboPreset: NSMenuItem
     let turboStatus: NSMenuItem
     let coolingSlider: NSMenuItem
     let manualTimer: NSMenuItem
@@ -25,6 +26,7 @@ struct MenuRows {
     let color: NSMenuItem
     let turnOff: NSMenuItem
     let multiCoolerToggle: NSMenuItem
+    let menuBarBatteryToggle: NSMenuItem
     let addCooler: NSMenuItem
     let changeDevice: NSMenuItem
 }
@@ -122,6 +124,13 @@ extension AppDelegate: NSMenuDelegate {
         let autoOptionsItem = wrap(autoOptions)
         menu.addItem(autoOptionsItem)
 
+        turboPresetPicker = TurboPresetPickerView(width: width)
+        turboPresetPicker.onSelect = { [weak self] in self?.selectTurboPreset($0) }
+        turboPresetPicker.panelSegment = .middle
+        let turboPresetItem = wrap(turboPresetPicker)
+        turboPresetItem.isHidden = true
+        menu.addItem(turboPresetItem)
+
         turboStatus = TurboStatusView(width: width)
         turboStatus.panelSegment = .bottom
         let turboStatusItem = wrap(turboStatus)
@@ -184,6 +193,11 @@ extension AppDelegate: NSMenuDelegate {
         let multiCoolerItem = wrap(multiCoolerToggle)
         menu.addItem(multiCoolerItem)
 
+        menuBarBatteryToggle = MenuBarBatteryToggleView(width: width)
+        menuBarBatteryToggle.onToggle = { [weak self] in self?.setShowMenuBarBattery($0) }
+        let menuBarBatteryItem = wrap(menuBarBatteryToggle)
+        menu.addItem(menuBarBatteryItem)
+
         addCoolerRow = MenuActionRow(width: width, title: "Add Cooler…", symbol: "plus.circle")
         addCoolerRow.onClick = { [weak self] in self?.addCooler() }
         let addCooler = wrap(addCoolerRow)
@@ -219,6 +233,7 @@ extension AppDelegate: NSMenuDelegate {
                         coolingHeader: coolingHeader,
                         modeSwitch: modeSwitchItem,
                         autoOptions: autoOptionsItem,
+                        turboPreset: turboPresetItem,
                         turboStatus: turboStatusItem,
                         coolingSlider: coolingSliderItem,
                         manualTimer: manualTimerItem,
@@ -229,6 +244,7 @@ extension AppDelegate: NSMenuDelegate {
                         color: colorItem,
                         turnOff: turnOff,
                         multiCoolerToggle: multiCoolerItem,
+                        menuBarBatteryToggle: menuBarBatteryItem,
                         addCooler: addCooler,
                         changeDevice: changeDevice)
 
@@ -239,6 +255,7 @@ extension AppDelegate: NSMenuDelegate {
 
     /// Animate the fan only while the menu is actually visible.
     func menuWillOpen(_ menu: NSMenu) {
+        sampleBattery()
         coolerPanel.startAnimating()
         refresh()
     }

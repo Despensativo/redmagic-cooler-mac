@@ -14,6 +14,7 @@ enum ControlTarget: Equatable {
 /// Manual 60% + Rainbow or LED Off — while `"Todos"` broadcasts edits to every cooler.
 struct CoolerControlConfig: Codable, Equatable {
     var appModeRaw: String
+    var turboPresetRaw: String
     var manualStep: Int
     var manualTimeoutHours: Int
     var ledEffectRaw: Int
@@ -23,6 +24,11 @@ struct CoolerControlConfig: Codable, Equatable {
     var appMode: AppMode {
         get { AppMode(persisted: appModeRaw) }
         set { appModeRaw = newValue.rawValue }
+    }
+
+    var turboPreset: TurboPreset {
+        get { TurboPreset(persisted: turboPresetRaw) }
+        set { turboPresetRaw = newValue.rawValue }
     }
 
     var manualTimeout: ManualTimer.Timeout {
@@ -46,18 +52,49 @@ struct CoolerControlConfig: Codable, Equatable {
         ledEffect.usesPickedColor(breathStyle: breathStyle)
     }
 
+    enum CodingKeys: String, CodingKey {
+        case appModeRaw
+        case turboPresetRaw
+        case manualStep
+        case manualTimeoutHours
+        case ledEffectRaw
+        case breathStyleRaw
+        case ledHue
+    }
+
     init(appMode: AppMode = .auto,
+         turboPreset: TurboPreset = .maxPower,
          manualStep: Int = CoolingSliderView.defaultStep,
          manualTimeout: ManualTimer.Timeout = .oneHour,
          ledEffect: LedEffect = .auto,
          breathStyle: BreathStyle = .colorful,
          ledHue: Double = 0.0) {
         self.appModeRaw = appMode.rawValue
+        self.turboPresetRaw = turboPreset.rawValue
         self.manualStep = manualStep.clamped(to: CoolingSliderView.indexRange)
         self.manualTimeoutHours = manualTimeout.rawValue
         self.ledEffectRaw = ledEffect.rawValue
         self.breathStyleRaw = breathStyle.rawValue
         self.ledHue = ledHue.clamped(to: 0...1)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let modeRaw = try c.decodeIfPresent(String.self, forKey: .appModeRaw)
+        let presetRaw = try c.decodeIfPresent(String.self, forKey: .turboPresetRaw)
+        let step = try c.decodeIfPresent(Int.self, forKey: .manualStep) ?? CoolingSliderView.defaultStep
+        let timeoutHours = try c.decodeIfPresent(Int.self, forKey: .manualTimeoutHours) ?? ManualTimer.Timeout.oneHour.rawValue
+        let effectRaw = try c.decodeIfPresent(Int.self, forKey: .ledEffectRaw) ?? LedEffect.auto.rawValue
+        let breathRaw = try c.decodeIfPresent(String.self, forKey: .breathStyleRaw)
+        let hue = try c.decodeIfPresent(Double.self, forKey: .ledHue) ?? 0.0
+
+        self.appModeRaw = AppMode(persisted: modeRaw).rawValue
+        self.turboPresetRaw = TurboPreset(persisted: presetRaw).rawValue
+        self.manualStep = step.clamped(to: CoolingSliderView.indexRange)
+        self.manualTimeoutHours = ManualTimer.Timeout(persisted: timeoutHours).rawValue
+        self.ledEffectRaw = (LedEffect(rawValue: effectRaw) ?? .auto).rawValue
+        self.breathStyleRaw = BreathStyle(persisted: breathRaw).rawValue
+        self.ledHue = hue.clamped(to: 0...1)
     }
 }
 

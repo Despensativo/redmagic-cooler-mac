@@ -8,6 +8,7 @@ final class TurboStatusView: PanelRowView {
 
     static let height: CGFloat = 60
     private static let pad = UIStyle.panelContentX
+    private var isNativeOverclock = false
     private var subtitleText = "Potência e ventoinha no máximo · Resfriamento ininterrupto"
 
     init(width: CGFloat) {
@@ -19,10 +20,12 @@ final class TurboStatusView: PanelRowView {
 
     override var isFlipped: Bool { true }
 
-    func configure(ratedWatts: Int?, telemetry: CoolerTelemetry?) {
+    func configure(ratedWatts: Int?, telemetry: CoolerTelemetry?, nativeOverclock: Bool = false) {
         var parts: [String] = []
         if let rpm = telemetry?.fanRPM, rpm > 0 {
             parts.append("\(rpm) RPM")
+        } else if nativeOverclock {
+            parts.append("Preset nativo (~25W)")
         } else if let ratedWatts {
             parts.append("Pico \(ratedWatts)W")
         } else {
@@ -31,10 +34,11 @@ final class TurboStatusView: PanelRowView {
         if let watts = telemetry?.watts, watts > 0 {
             parts.append("\(watts)W ativos")
         }
-        parts.append("Resfriamento ininterrupto")
+        parts.append(nativeOverclock ? "Curva interna do firmware" : "Resfriamento ininterrupto")
         let next = parts.joined(separator: " · ")
-        if next != subtitleText {
+        if next != subtitleText || nativeOverclock != isNativeOverclock {
             subtitleText = next
+            isNativeOverclock = nativeOverclock
             needsDisplay = true
         }
     }
@@ -44,20 +48,24 @@ final class TurboStatusView: PanelRowView {
 
         let pad = Self.pad
         let contentWidth = bounds.width - pad * 2
+        let accent: NSColor = isNativeOverclock ? .systemOrange : .systemRed
 
         // Card container
         let cardRect = NSRect(x: pad, y: 6, width: contentWidth, height: Self.height - 12)
-        NSColor.systemRed.withAlphaComponent(0.08).setFill()
+        accent.withAlphaComponent(0.08).setFill()
         let path = NSBezierPath(roundedRect: cardRect, xRadius: 7, yRadius: 7)
         path.fill()
-        NSColor.systemRed.withAlphaComponent(0.20).setStroke()
+        accent.withAlphaComponent(0.20).setStroke()
         path.lineWidth = 1
         path.stroke()
 
         // 1. Title
-        let titleAttr = UIStyle.text("⚡ Turbo Boost 100% (Potência Máxima)",
+        let titleText = isNativeOverclock
+            ? "🔥 Overclock Nativo BR64 (Padrão de Fábrica)"
+            : "⚡ Turbo Boost 100% (Potência Máxima)"
+        let titleAttr = UIStyle.text(titleText,
                                      NSFont.systemFont(ofSize: 11, weight: .semibold),
-                                     .systemRed)
+                                     accent)
         titleAttr.draw(at: NSPoint(x: pad + 10, y: 12))
 
         // 2. Subtitle

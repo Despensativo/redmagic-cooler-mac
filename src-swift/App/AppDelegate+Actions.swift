@@ -30,16 +30,24 @@ extension AppDelegate {
                 manualTimer.stop()
                 manualTimedOut = false
             }
-            let otherCoolerAlreadyInAuto = ble.connectedCoolers.contains {
-                !targets.contains($0.id) && configForCooler(id: $0.id).appMode == .auto
-            }
+            let targetCurves = Set(targets.compactMap { id -> StepLadderCurve? in
+                guard let info = ble.coolerInfo(id: id) else { return nil }
+                return StepLadderCurve.forProfile(info.profile)
+            })
+            let curvesToCheck: Set<StepLadderCurve> = targetCurves.isEmpty ? [.standard, .highPower40W] : targetCurves
+            let activeOtherCurves = Set(ble.connectedCoolers.compactMap { cooler -> StepLadderCurve? in
+                guard !targets.contains(cooler.id),
+                      configForCooler(id: cooler.id).appMode == .auto else { return nil }
+                return StepLadderCurve.forProfile(cooler.profile)
+            })
             for id in targets {
                 updateManualTimer(for: id) { $0.stop() }
                 coolerManualTimedOut.remove(id)
                 updateConfig(for: id) { $0.appMode = .auto }
+                ble.setPreferNativeOverclock(false, forCoolerId: id)
             }
-            if !otherCoolerAlreadyInAuto {
-                autopilot.resetStandby(isStandby: true)
+            for curve in curvesToCheck where !activeOtherCurves.contains(curve) {
+                autopilotPolicy(for: curve).resetStandby(isStandby: true)
             }
             if !isSafetyGovernorActive {
                 runAutopilot(force: true)
@@ -66,14 +74,43 @@ extension AppDelegate {
                 updateManualTimer(for: id) { $0.stop() }
                 coolerManualTimedOut.remove(id)
                 updateConfig(for: id) { $0.appMode = .turbo }
+                let useNativeOC = (configForCooler(id: id).turboPreset == .nativeOverclock)
                 if !isSafetyGovernorActive {
-                    ble.applyToCooler(id: id, mode: .max, fanPercent: 100)
+                    applyClampedCooling(to: id, mode: .max, fanPercent: 100, preferNativeOverclock: useNativeOC, force: true)
                 } else {
-                    ble.applyToCooler(id: id, mode: .off, fanPercent: 0)
+                    applyClampedCooling(to: id, mode: .off, fanPercent: 0, preferNativeOverclock: false, force: true)
                 }
             }
             scheduleLedReassertion()
         }
+        refresh()
+    }
+
+    func selectTurboPreset(_ preset: TurboPreset) {
+        guard beginSwitching() else { return }
+        let targets = resolvedTargetIDs()
+        let isBroadcast = (selectedTarget == .all || ble.connectedCount <= 1)
+
+        if isBroadcast {
+            setTurboPreset(preset)
+        }
+
+        for id in targets {
+            updateConfig(for: id) { $0.turboPreset = preset }
+            if configForCooler(id: id).appMode == .turbo {
+                if !isSafetyGovernorActive {
+                    applyClampedCooling(to: id,
+                                        mode: .max,
+                                        fanPercent: 100,
+                                        preferNativeOverclock: preset == .nativeOverclock,
+                                        force: true)
+                } else {
+                    applyClampedCooling(to: id, mode: .off, fanPercent: 0, preferNativeOverclock: false, force: true)
+                }
+            }
+        }
+        EventLogger.record("turbo preset → \(preset.rawValue) [target=\(isBroadcast ? "all" : "single")]")
+        scheduleLedReassertion()
         refresh()
     }
 
@@ -82,9 +119,10 @@ extension AppDelegate {
     /// the new threshold on each change.
     func setAutoProfile(_ profile: AutoProfile) {
         autopilot.setProfile(profile)
+        highPowerAutopilot.setProfile(profile)
         UserDefaults.standard.set(profile.rawValue, forKey: "AutoProfile")
         EventLogger.record("auto profile → \(profile.rawValue)")
-        if appMode == .auto { runAutopilot() }
+        if anyConnectedCoolerInAuto() { runAutopilot() }
         refresh()
     }
 
@@ -92,8 +130,9 @@ extension AppDelegate {
 
     func setEngage(_ celsius: Double) {
         autopilot.setEngage(celsius)
+        highPowerAutopilot.setEngage(celsius)
         EventLogger.record("autopilot engage → \(Int(round(autopilot.engageC)))°C")
-        if appMode == .auto { runAutopilot() }
+        if anyConnectedCoolerInAuto() { runAutopilot() }
         refreshCards(connected: ble.isConnected)
         refreshStatusItemButton()
         debounceSettingsSave()
@@ -101,8 +140,9 @@ extension AppDelegate {
 
     func setShutoff(_ celsius: Double) {
         autopilot.setShutoff(celsius)
+        highPowerAutopilot.setShutoff(celsius)
         EventLogger.record("autopilot shutoff → \(Int(round(autopilot.shutoffC)))°C")
-        if appMode == .auto { runAutopilot() }
+        if anyConnectedCoolerInAuto() { runAutopilot() }
         refreshCards(connected: ble.isConnected)
         debounceSettingsSave()
     }
@@ -120,9 +160,10 @@ extension AppDelegate {
 
     func setSmartMaxMinFan(_ percent: UInt8) {
         autopilot.setMinFanPercent(percent)
+        highPowerAutopilot.setMinFanPercent(percent)
         UserDefaults.standard.set(Int(autopilot.minFanPercent), forKey: Config.Key.smartMaxMinFan)
         EventLogger.record("smart max min fan → \(autopilot.minFanPercent)%")
-        if appMode == .auto { runAutopilot() }
+        if anyConnectedCoolerInAuto() { runAutopilot() }
         refresh()
     }
 
@@ -157,9 +198,13 @@ extension AppDelegate {
             }
 
             if !isSafetyGovernorActive {
-                ble.applyToCooler(id: id, mode: step.mode, fanPercent: step.fanPercent)
+                applyClampedCooling(to: id,
+                                    mode: step.mode,
+                                    fanPercent: step.fanPercent,
+                                    preferNativeOverclock: false,
+                                    force: true)
             } else {
-                ble.applyToCooler(id: id, mode: .off, fanPercent: 0)
+                applyClampedCooling(to: id, mode: .off, fanPercent: 0, preferNativeOverclock: false, force: true)
             }
         }
         if isSafetyGovernorActive {
@@ -303,6 +348,11 @@ extension AppDelegate {
         UserDefaults.standard.set(mode.rawValue, forKey: Config.Key.appMode)
     }
 
+    private func setTurboPreset(_ preset: TurboPreset) {
+        turboPreset = preset
+        UserDefaults.standard.set(preset.rawValue, forKey: Config.Key.turboPreset)
+    }
+
     func setLowTec(_ enabled: Bool) {
         guard !isSwitching else { return }
         let targetId: UUID?
@@ -328,6 +378,14 @@ extension AppDelegate {
         refresh()
     }
 
+    func setShowMenuBarBattery(_ enabled: Bool) {
+        showMenuBarBattery = enabled
+        UserDefaults.standard.set(enabled, forKey: Config.Key.showMenuBarBattery)
+        lastMenuBarTitleKey = nil
+        EventLogger.record("menu-bar battery → \(enabled ? "ON" : "OFF")")
+        refresh()
+    }
+
     func addCooler() {
         guard ble.isMultiCoolerEnabled else { return }
         isAddingDevice = true
@@ -348,6 +406,7 @@ extension AppDelegate {
         }
         coolerManualTimers.removeValue(forKey: id)
         coolerManualTimedOut.remove(id)
+        hotSideProtectors.removeValue(forKey: id)
         lastWrittenAutoLedColor.removeValue(forKey: id)
         lastWrittenAutoLedTime.removeValue(forKey: id)
         ble.disconnectCooler(id: id)

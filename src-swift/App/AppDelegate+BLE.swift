@@ -26,6 +26,7 @@ extension AppDelegate: CoolerBLEManagerDelegate {
             mountAttached = nil
             lastTelemetryAt = nil
             isAddingDevice = false
+            hotSideProtectors.removeAll()
             switchMonitor.reset()
         }
         refresh()
@@ -62,7 +63,7 @@ extension AppDelegate: CoolerBLEManagerDelegate {
         if !isAdditional {
             if turnOffOnConnect {
                 turnOffOnConnect = false
-                autopilot.resetStandby(isStandby: true)
+                resetAllAutopilotsStandby(isStandby: true)
             }
             if cooler.supportsLowTec {
                 EventLogger.record("connected (\(cooler.profile.modelName)) — deferring \(appMode.rawValue) sync 1.00s for BR64 initial state readback")
@@ -81,6 +82,17 @@ extension AppDelegate: CoolerBLEManagerDelegate {
             let syncJoined: () -> Void = { [weak self] in
                 guard let self, self.ble.coolerInfo(id: cooler.id)?.isConnected == true else { return }
                 let cfg = self.configForCooler(id: cooler.id)
+                if cfg.appMode == .auto {
+                    let joinedCurve = StepLadderCurve.forProfile(cooler.profile)
+                    let otherOnSameCurve = self.ble.connectedCoolers.contains {
+                        $0.id != cooler.id
+                            && self.configForCooler(id: $0.id).appMode == .auto
+                            && StepLadderCurve.forProfile($0.profile) == joinedCurve
+                    }
+                    if !otherOnSameCurve {
+                        self.autopilotPolicy(for: joinedCurve).resetStandby(isStandby: true)
+                    }
+                }
                 EventLogger.record("multi-cooler — syncing joined \(cooler.profile.modelName) to \(cfg.appMode.rawValue)")
                 self.applyHardwareForCooler(id: cooler.id, force: true)
             }
@@ -103,6 +115,7 @@ extension AppDelegate: CoolerBLEManagerDelegate {
     func bleManager(_ manager: CoolerBLEManager, didReceive telemetry: CoolerTelemetry) {
         self.telemetry = telemetry
         lastTelemetryAt = Date().timeIntervalSince1970
+        evaluateHotSideProtectors()
         refresh()
         writeProbeSnapshot()
     }

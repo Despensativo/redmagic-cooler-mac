@@ -1,4 +1,4 @@
-# Autopilot — Deterministic Step-Ladder Engine v3.1
+# Autopilot — Deterministic Step-Ladder Engine v3.2
 
 Smart Cooler Control uses a deterministic 4-stage **Step-Ladder Engine** with asymmetric hysteresis, dynamic dwell time, thermal velocity bypass, and a hardware-grade **Universal Condensation Safety Governor**.
 

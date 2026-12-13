@@ -20,13 +20,23 @@ struct CoolerTelemetry: Equatable {
     /// USB-PD input voltage/power tier reported by Black Shark 6 Max (`< 12` indicates < 30W supply).
     let inputVoltsTier: Int?
 
+    /// Hardware-confirmed Peltier (TEC) power state read back from the cooler
+    /// (REDMAGIC `0x1011`: `0x02` = ON, `0x03` = OFF). `nil` when the device does not report it.
+    let tecActive: Bool?
+
+    /// `false` when the device reports no trustworthy plate temperature (e.g. REDMAGIC 5 Pro, whose
+    /// `0x1014` stays frozen at 32°C whether the TEC is cooling or off), so `coldC` must not be shown.
+    let hasPlateTemperature: Bool
+
     init(
         coldC: Int,
         hotC: Int,
         ambientC: Int,
         fanRPM: Int?,
         watts: Int? = nil,
-        inputVoltsTier: Int? = nil
+        inputVoltsTier: Int? = nil,
+        tecActive: Bool? = nil,
+        hasPlateTemperature: Bool = true
     ) {
         self.coldC = coldC
         self.hotC = hotC
@@ -34,5 +44,7 @@ struct CoolerTelemetry: Equatable {
         self.fanRPM = fanRPM
         self.watts = watts
         self.inputVoltsTier = inputVoltsTier
+        self.tecActive = tecActive
+        self.hasPlateTemperature = hasPlateTemperature
     }
 }

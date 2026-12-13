@@ -648,10 +648,40 @@ func runTests() {
     assert(br64Driver.reportedWorkMode == .silent)
     assert(br64Driver.parseUpdate([0x05, 0x07, 0x08, 0x00, 0x01]) == .mode(.off))
 
-    // Low-TEC capability & query vs ACK decoding (BR64 only)
+    // Low-TEC & Native Overclock capability + query vs ACK decoding (BR64 only)
     assert(br64Driver.supportsLowTec, "BR64 must expose hardware Low-TEC control")
     assert(!bs5ProDriver.supportsLowTec, "BR52/5 Pro should not expose BR64 Low-TEC toggle")
     assert(!(DeviceProfile.magcooler5Pro.makeDriver().supportsLowTec), "REDMAGIC 5 Pro must not expose Low-TEC toggle")
+    assert(br64Driver.supportsNativeOverclock, "BR64 must expose native firmware Overclock preset option")
+    assert(!bs5ProDriver.supportsNativeOverclock, "BR52/5 Pro must not expose BR64 native Overclock selector")
+    assert(!(DeviceProfile.magcooler5Pro.makeDriver().supportsNativeOverclock), "REDMAGIC 5 Pro must not expose BR64 native Overclock selector")
+
+    // Native Overclock opt-in in Turbo (`.max / 100%`) vs default Custom Gear 5 (`0x04 0x05`)
+    _ = br64Driver.parseUpdate([0x0B, 0x06, 0x20, 0x00, 0x06, 0x2F, 0x44, 0x16, 0x28, 0x0F, 0x01]) // 15V (40W capable)
+    assert(!br64Driver.preferNativeOverclock)
+    assert(br64Driver.coolingCommands(mode: .max, fanPercent: 100)[1] == [0x06, 0x05, 0x00, 0x00, 0x04, 0x05],
+           "Default BR64 Turbo must remain 40W Custom Gear 5 (0x04 0x05)")
+    br64Driver.setPreferNativeOverclock(true)
+    assert(br64Driver.preferNativeOverclock)
+    assert(br64Driver.coolingCommands(mode: .max, fanPercent: 100) == [
+        [0x05, 0x07, 0x00, 0x00, 0x00],
+        [0x06, 0x05, 0x00, 0x00, 0x01, 0x00]
+    ], "BR64 Turbo with native Overclock selected must emit 0x01 0x00 on >= 30W PD")
+    // Non-100% steps and Standby cutoff (< 36°C Safety Governor) must remain unaffected
+    assert(br64Driver.coolingCommands(mode: .max, fanPercent: 90)[1] == [0x06, 0x05, 0x00, 0x00, 0x04, 0x05])
+    assert(br64Driver.coolingCommands(mode: .medium, fanPercent: 75)[1] == [0x06, 0x05, 0x00, 0x00, 0x04, 0x04])
+    assert(br64Driver.coolingCommands(mode: .off, fanPercent: 0) == [[0x05, 0x07, 0x00, 0x00, 0x01]])
+    // PD tier 12 (30W) still allows native Overclock (`0x01 0x00`), while < 30W (tier 10) safely caps to Custom Gear 3
+    _ = br64Driver.parseUpdate([0x0B, 0x06, 0x20, 0x00, 0x02, 0x24, 0x10, 0x0E, 0x1E, 0x0C, 0x01]) // tier 12
+    assert(br64Driver.coolingCommands(mode: .max, fanPercent: 100)[1] == [0x06, 0x05, 0x00, 0x00, 0x01, 0x00])
+    _ = br64Driver.parseUpdate([0x0B, 0x06, 0x20, 0x00, 0x06, 0x22, 0xE8, 0x03, 0x14, 0x0A, 0x01]) // tier 10 (<30W)
+    assert(br64Driver.coolingCommands(mode: .max, fanPercent: 100)[1] == [0x06, 0x05, 0x00, 0x00, 0x04, 0x03])
+    br64Driver.setPreferNativeOverclock(false)
+    _ = br64Driver.parseUpdate([0x0B, 0x06, 0x20, 0x00, 0x06, 0x2F, 0x44, 0x16, 0x28, 0x0F, 0x01]) // back to tier 15
+    assert(br64Driver.coolingCommands(mode: .max, fanPercent: 100)[1] == [0x06, 0x05, 0x00, 0x00, 0x04, 0x05])
+    bs5ProDriver.setPreferNativeOverclock(true)
+    assert(!bs5ProDriver.preferNativeOverclock && bs5ProDriver.coolingCommands(mode: .max, fanPercent: 100)[1] == [0x06, 0x05, 0x00, 0x00, 0x04, 0x05])
+
     assert(br64Driver.parseUpdate([0x85, 0x06, 0x00, 0x00, 0x01]) == .none, "Low-TEC write ACK must return .none")
     assert(br64Driver.parseUpdate([0x85, 0x06, 0x08, 0x00, 0x01]) == .lowTec(true))
     assert(br64Driver.reportedLowTecEnabled == true)
@@ -748,7 +778,7 @@ func runTests() {
         profile: .blackSharkMagCooler6Max, phase: .ready,
         mode: .max, fanPercent: 100,
         telemetry: CoolerTelemetry(coldC: 8, hotC: 46, ambientC: 0, fanRPM: 5700, watts: 40, inputVoltsTier: 15),
-        lowTecEnabled: false, mountAttached: nil, supportsLowTec: true
+        lowTecEnabled: false, mountAttached: nil, supportsLowTec: true, supportsNativeOverclock: true
     )
     let sampleRMInfo = CoolerBLEManager.ConnectedCoolerInfo(
         id: UUID(), name: "RM Magcooler 5pro",
@@ -758,6 +788,13 @@ func runTests() {
     )
     assert(CoolerPanelView.formatCompactCoolerSummary(sampleBSInfo, mode: .max, fanPercent: 100, appMode: .auto)
            == "6 Max · 8°C/46°C · 40W · Auto")
+    assert(CoolerPanelView.formatCompactCoolerSummary(sampleBSInfo, mode: .max, fanPercent: 100,
+                                                      appMode: .turbo, turboPreset: .nativeOverclock)
+           == "6 Max · 8°C/46°C · 40W · Overclock")
+    assert(CoolerPanelView.formatCompactCoolerSummary(sampleRMInfo, mode: .max, fanPercent: 100,
+                                                      appMode: .turbo, turboPreset: .nativeOverclock)
+           == "5 Pro · 100% · Turbo")
+    assert(CoolerPanelView.Note.turboNativeOverclock.text.contains("Overclock Nativo BR64"))
     assert(CoolerPanelView.formatCompactCoolerSummary(sampleRMInfo, mode: .medium, fanPercent: 75, appMode: .manual)
            == "5 Pro · 75% · Manual")
     assert(CoolerPanelView.formatCompactCoolerSummary(sampleRMInfo, mode: .off, fanPercent: 0, appMode: .manual)
@@ -787,16 +824,325 @@ func runTests() {
     assert(tabsIdentical.map(\.label) == ["BS 6 Max #1", "BS 6 Max #2"],
            "Expected numbered disambiguation, got \(tabsIdentical.map(\.label))")
 
-    // Independent per-cooler config persistence round-trip
-    let cfgA = CoolerControlConfig(appMode: .auto, manualStep: 6, manualTimeout: .oneHour,
+    // Independent per-cooler config persistence round-trip + legacy Build 40 JSON migration
+    let cfgA = CoolerControlConfig(appMode: .turbo, turboPreset: .nativeOverclock,
+                                   manualStep: 6, manualTimeout: .oneHour,
                                    ledEffect: .auto, breathStyle: .colorful, ledHue: 0.25)
-    let cfgB = CoolerControlConfig(appMode: .manual, manualStep: 4, manualTimeout: .twoHours,
+    let cfgB = CoolerControlConfig(appMode: .manual, turboPreset: .maxPower,
+                                   manualStep: 4, manualTimeout: .twoHours,
                                    ledEffect: .colorful, breathStyle: .monochrome, ledHue: 0.80)
     CoolerConfigStore.saveAll([bsUUID: cfgA, rmUUID: cfgB], defaults: multiDefaults)
     let loadedCfgs = CoolerConfigStore.loadAll(defaults: multiDefaults)
     assert(loadedCfgs[bsUUID] == cfgA && loadedCfgs[rmUUID] == cfgB,
            "Per-cooler configs must round-trip independently without clobbering each other")
+    assert(loadedCfgs[bsUUID]?.turboPreset == .nativeOverclock && loadedCfgs[rmUUID]?.turboPreset == .maxPower)
+
+    let legacyJson = """
+    {"\(bsUUID)":{"appModeRaw":"turbo","manualStep":7,"manualTimeoutHours":2,"ledEffectRaw":4,"breathStyleRaw":"monochrome","ledHue":0.5}}
+    """.data(using: .utf8)!
+    multiDefaults.set(legacyJson, forKey: Config.Key.coolerConfigs)
+    let migratedCfgs = CoolerConfigStore.loadAll(defaults: multiDefaults)
+    assert(migratedCfgs[bsUUID]?.appMode == .turbo
+           && migratedCfgs[bsUUID]?.turboPreset == .maxPower
+           && migratedCfgs[bsUUID]?.manualStep == 7,
+           "Legacy CoolerControlConfig JSON without turboPresetRaw must migrate cleanly to .maxPower")
     print("  ✅ Multi-Cooler (2+) & Target Tabs: Independent configs, tab disambiguation & compact summaries verified")
+
+    // L. High-Power 40W+ Step-Ladder Curve (40° / 50° / 60° / > 70°C) vs Standard (< 40W) Curve
+    print("\n🔥 Testing High-Power 40W+ Curve (40°/50°/60°/>70°C) vs Standard (<40W) Curve...")
+    assert(StepLadderCurve.forProfile(.blackSharkMagCooler6Max) == .highPower40W, "Black Shark 6 Max (40W) must use .highPower40W")
+    assert(StepLadderCurve.forProfile(.vcCooler6ProPlus) == .highPower40W, "REDMAGIC 6 Pro+ (40W) must use .highPower40W")
+    assert(StepLadderCurve.forProfile(.onePlus45WLiquidCooler) == .highPower40W, "OnePlus 45W must use .highPower40W")
+    assert(StepLadderCurve.forProfile(.magcooler5Pro) == .standard, "REDMAGIC 5 Pro (36W) must stay on .standard")
+    assert(StepLadderCurve.forProfile(.vcCooler6Pro) == .standard, "REDMAGIC 6 Pro (36W) must stay on .standard")
+    assert(StepLadderCurve.forProfile(.magcooler8Pro) == .standard, "REDMAGIC 8 Pro (36W) must stay on .standard")
+    assert(StepLadderCurve.forProfile(.blackSharkMagCooler5Pro) == .standard, "Black Shark 5 Pro (35W) must stay on .standard")
+    assert(StepLadderCurve.forProfile(.magcooler4Pro) == .standard, "REDMAGIC 4 Pro (27W) must stay on .standard")
+
+    let hpEngine = AutopilotPolicy(curve: .highPower40W)
+    hpEngine.resetStandby(isStandby: true)
+
+    // Standby below 40°C
+    var hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 39.5, now: 5000)
+    assert(hpDec.tier.coolingTier == .standby && hpDec.tier.fanPercent == 0)
+
+    // 40.0°C arms 4s wake dwell, engages Tier 1 after dwell
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 40.0, now: 5001)
+    assert(hpDec.tier.coolingTier == .standby, "40W+ curve must still confirm 4s standby wake dwell at 40°C")
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 46.0, now: 5006)
+    assert(hpDec.tier.coolingTier == .tier1_low && hpDec.tier.fanPercent == 40,
+           "40W+ curve at 46°C must hold Tier 1 (40%), got \(hpDec.tier.label)")
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 49.9, now: 5009)
+    assert(hpDec.tier.coolingTier == .tier1_low && hpDec.tier.fanPercent == 40,
+           "40W+ curve at 49.9°C must hold Tier 1 (40%), got \(hpDec.tier.label)")
+
+    // 50.0°C -> Tier 2 (60%), holds through 59.9°C (even at 58°C where standard hits Tier 4!)
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 50.0, now: 5012)
+    assert(hpDec.tier.coolingTier == .tier2_med && hpDec.tier.fanPercent == 60,
+           "40W+ curve at 50°C must engage Tier 2 (60%), got \(hpDec.tier.label)")
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 58.0, now: 5015)
+    assert(hpDec.tier.coolingTier == .tier2_med && hpDec.tier.fanPercent == 60,
+           "40W+ curve at 58°C must hold Tier 2 (60%, not 40W), got \(hpDec.tier.label)")
+
+    // 60.0°C -> Tier 3 (80% / BR64 Gear 4 25W); MUST NOT activate 40W even at 70.0°C!
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 60.0, now: 5018)
+    assert(hpDec.tier.coolingTier == .tier3_high && hpDec.tier.fanPercent == 80 && hpDec.tier.mode == .medium,
+           "40W+ curve at 60°C must engage Tier 3 (80% / 25W), got \(hpDec.tier.label)")
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 70.0, now: 5021)
+    assert(hpDec.tier.coolingTier == .tier3_high && hpDec.tier.fanPercent == 80 && hpDec.tier.mode == .medium,
+           "40W+ curve at exactly 70.0°C MUST stay Tier 3 (25W, not 40W), got \(hpDec.tier.label)")
+    assert(br64Driver.coolingCommands(mode: hpDec.tier.mode, fanPercent: hpDec.tier.fanPercent) == [
+        [0x05, 0x07, 0x00, 0x00, 0x00],
+        [0x06, 0x05, 0x00, 0x00, 0x04, 0x04]
+    ], "BR64 at 70.0°C in Auto must command Custom Gear 4 (25W), not Gear 5 (40W)")
+
+    // Strictly > 70.0°C (70.1°C) -> Tier 4 (100% / BR64 Gear 5 40W)
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 70.1, now: 5024)
+    assert(hpDec.tier.coolingTier == .tier4_turbo && hpDec.tier.fanPercent == 100 && hpDec.tier.mode == .max,
+           "40W+ curve at 70.1°C (> 70°C) must engage Tier 4 (100% / 40W), got \(hpDec.tier.label)")
+    assert(br64Driver.coolingCommands(mode: hpDec.tier.mode, fanPercent: hpDec.tier.fanPercent) == [
+        [0x05, 0x07, 0x00, 0x00, 0x00],
+        [0x06, 0x05, 0x00, 0x00, 0x04, 0x05]
+    ], "BR64 above 70°C in Auto must command Custom Gear 5 (40W)")
+
+    // Asymmetric hysteresis on 40W+ Tier 4: holds at 67.0°C, steps down to Tier 3 at 66.5°C after 20s dwell
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 67.0, now: 5027)
+    assert(hpDec.tier.coolingTier == .tier4_turbo, "40W+ curve must hold Tier 4 at 67.0°C (>= 67°C release)")
+    _ = hpEngine.evaluate(thermalState: .nominal, dieC: 66.5, now: 5030)
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 66.5, now: 5051)
+    assert(hpDec.tier.coolingTier == .tier3_high && hpDec.tier.fanPercent == 80,
+           "40W+ curve must step down to Tier 3 at 66.5°C after 20s dwell, got \(hpDec.tier.label)")
+
+    // Step-down from Tier 3 to Tier 2 (< 57°C release) and Tier 2 to Tier 1 (< 47°C release)
+    _ = hpEngine.evaluate(thermalState: .nominal, dieC: 56.5, now: 5060)
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 56.5, now: 5081)
+    assert(hpDec.tier.coolingTier == .tier2_med && hpDec.tier.fanPercent == 60,
+           "40W+ curve must step down to Tier 2 at 56.5°C after 20s dwell, got \(hpDec.tier.label)")
+    _ = hpEngine.evaluate(thermalState: .nominal, dieC: 46.5, now: 5090)
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 46.5, now: 5111)
+    assert(hpDec.tier.coolingTier == .tier1_low && hpDec.tier.fanPercent == 40,
+           "40W+ curve must step down to Tier 1 at 46.5°C after 20s dwell, got \(hpDec.tier.label)")
+
+    // Condensation safety cutoff still overrides 40W+ curve immediately
+    hpEngine.setTier(.tier4_turbo)
+    hpDec = hpEngine.evaluate(thermalState: .nominal, dieC: 35.5, now: 5120)
+    assert(hpDec.tier.coolingTier == .standby && hpDec.tier.fanPercent == 0)
+    print("  ✅ High-Power 40W+ Curve: 40°/50°/60°/>70°C (releases 38°/47°/57°/67°C) & BR64 Gear 4->5 gate verified")
+
+    // M. Hot-Side Heatsink Overheat Protection (Anti-OTP 60°C Cutoff Guard)
+    print("\n🌡️ Testing Hot-Side Heatsink Overheat Protection (40W → 25W → 18W → 8W, Hysteresis <= 51°C)...")
+    let hotGuard = HotSideProtector()
+
+    // Coolers without hot-side thermistor (hotC == 0) must never trigger protection
+    assert(!hotGuard.evaluate(hotC: 0, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: false, now: 6000))
+    assert(hotGuard.cap == .unlimited)
+
+    // 55°C is safe (< 56°C trigger)
+    assert(!hotGuard.evaluate(hotC: 55, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: false, now: 6002))
+    assert(hotGuard.cap == .unlimited)
+
+    // 56°C while at 40W (Turbo Max) -> immediate step-down to Tier 3 (25W / 80% / BR64 Gear 4)
+    assert(hotGuard.evaluate(hotC: 56, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: false, now: 6004))
+    assert(hotGuard.cap == .tier3_high && hotGuard.cap.displayLabel(for: .blackSharkMagCooler6Max) == "25W")
+    let clamp25 = hotGuard.clamp(mode: .max, fanPercent: 100, preferNativeOverclock: false)
+    assert(clamp25.wasCapped && clamp25.mode == .medium && clamp25.fanPercent == 80 && !clamp25.preferNativeOverclock)
+    assert(br64Driver.coolingCommands(mode: clamp25.mode, fanPercent: clamp25.fanPercent) == [
+        [0x05, 0x07, 0x00, 0x00, 0x00],
+        [0x06, 0x05, 0x00, 0x00, 0x04, 0x04]
+    ], "Clamped 25W tier must map to BR64 Custom Gear 4")
+
+    // Settle guard: 2s later at 56°C must NOT double-step immediately
+    assert(!hotGuard.evaluate(hotC: 56, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: false, now: 6006))
+    assert(hotGuard.cap == .tier3_high)
+
+    // Emergency escalation: 6s later at 58°C -> immediately drops 25W -> 18W (60% / BR64 Gear 3)
+    assert(hotGuard.evaluate(hotC: 58, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: false, now: 6010))
+    assert(hotGuard.cap == .tier2_med && hotGuard.cap.displayLabel(for: .blackSharkMagCooler6Max) == "18W")
+    let clamp18 = hotGuard.clamp(mode: .max, fanPercent: 100, preferNativeOverclock: false)
+    assert(clamp18.wasCapped && clamp18.mode == .medium && clamp18.fanPercent == 60)
+    assert(br64Driver.coolingCommands(mode: clamp18.mode, fanPercent: clamp18.fanPercent) == [
+        [0x05, 0x07, 0x00, 0x00, 0x00],
+        [0x06, 0x05, 0x00, 0x00, 0x04, 0x03]
+    ], "Clamped 18W tier must map to BR64 Custom Gear 3")
+
+    // Further escalation at 59°C after 6s -> drops 18W -> 8W (40% / BR64 Gear 1), never turns fan off
+    assert(hotGuard.evaluate(hotC: 59, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: false, now: 6016))
+    assert(hotGuard.cap == .tier1_low && hotGuard.cap.displayLabel(for: .blackSharkMagCooler6Max) == "8W")
+    let clamp8 = hotGuard.clamp(mode: .max, fanPercent: 100, preferNativeOverclock: false)
+    assert(clamp8.wasCapped && clamp8.mode == .low && clamp8.fanPercent == 40)
+
+    // Hysteresis deadband (52..55°C): holds cap steadily without recovering prematurely
+    assert(!hotGuard.evaluate(hotC: 53, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: false, now: 6050))
+    assert(hotGuard.cap == .tier1_low)
+
+    // Gradual recovery (<= 51°C for 20s per step): 8W -> 18W -> 25W -> 40W
+    assert(!hotGuard.evaluate(hotC: 51, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: false, now: 6060))
+    assert(!hotGuard.evaluate(hotC: 50, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: false, now: 6079))
+    assert(hotGuard.evaluate(hotC: 50, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: false, now: 6080))
+    assert(hotGuard.cap == .tier2_med, "Expected 1-step recovery to 18W after 20s <= 51°C")
+    assert(hotGuard.evaluate(hotC: 49, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: false, now: 6100))
+    assert(hotGuard.cap == .tier3_high, "Expected 1-step recovery to 25W after another 20s <= 51°C")
+    assert(hotGuard.evaluate(hotC: 48, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: false, now: 6120))
+    assert(hotGuard.cap == .unlimited, "Expected full recovery to 40W after another 20s <= 51°C")
+
+    // Native Overclock (25W) starting at 56°C must drop directly to 18W (not stay at 25W!)
+    let ocGuard = HotSideProtector()
+    assert(ocGuard.evaluate(hotC: 56, requestedMode: .max, requestedFanPercent: 100, preferNativeOverclock: true, now: 7000))
+    assert(ocGuard.cap == .tier2_med, "Native Overclock (25W) at 56°C must step directly down to 18W (.tier2_med)")
+    let ocClamped = ocGuard.clamp(mode: .max, fanPercent: 100, preferNativeOverclock: true)
+    assert(ocClamped.wasCapped && ocClamped.mode == .medium && ocClamped.fanPercent == 60 && !ocClamped.preferNativeOverclock)
+
+    // Panel warning copy check
+    assert(CoolerPanelView.Note.hotSideThrottled(hotC: 56, capLabel: "25W").text == "Hot 56°C — reduzido p/ 25W (evita corte 60°C)")
+    print("  ✅ Hot-Side Protection: 40W→25W→18W→8W step-down, Native OC→18W, <=51°C 20s staged recovery & panel notice verified")
+
+    // N. REDMAGIC 5 Pro Telemetry: 0x1014 / 0x1015 tag 0x04 temperature + 0x1011 TEC state (official C5312d)
+    print("\n🧊 Testing REDMAGIC 5 Pro Temperature & TEC State Telemetry...")
+    assert(RedMagicDriver.decodeTecActive(rawMode: 0x02) == true, "0x1011 = 0x02 must decode as TEC ON")
+    assert(RedMagicDriver.decodeTecActive(rawMode: 0x03) == false, "0x1011 = 0x03 must decode as TEC OFF")
+    assert(RedMagicDriver.decodeTecActive(rawMode: 0x08) == nil, "Unknown 0x1011 byte must not claim a TEC state")
+    assert(RedMagicDriver.decodeTemperatureC(rawByte: 0x12, profile: .magcooler5Pro) == 18, "5 Pro raw 0x12 -> 18°C (no offset)")
+    assert(RedMagicDriver.decodeTemperatureC(rawByte: 0xFD, profile: .magcooler5Pro) == -3, "5 Pro signed subzero 0xFD -> -3°C")
+    let rmTelemOn = CoolerTelemetry(coldC: 18, hotC: 0, ambientC: 0, fanRPM: nil, tecActive: true)
+    assert(CoolerPanelView.formatTelemetry(rmTelemOn) == "Sensor 18°C · TEC ligado",
+           "REDMAGIC panel must hide fake Hot 0°C, got \(CoolerPanelView.formatTelemetry(rmTelemOn) ?? "nil")")
+    let rmTelemOff = CoolerTelemetry(coldC: 27, hotC: 0, ambientC: 0, fanRPM: nil, tecActive: false)
+    assert(CoolerPanelView.formatTelemetry(rmTelemOff) == "Sensor 27°C · TEC desligado")
+    let rm5Info = CoolerBLEManager.ConnectedCoolerInfo(
+        id: UUID(), name: "RM Magcooler 5pro",
+        profile: .magcooler5Pro, phase: .ready,
+        mode: .max, fanPercent: 100,
+        telemetry: rmTelemOn, lowTecEnabled: nil, mountAttached: true, supportsLowTec: false
+    )
+    assert(CoolerPanelView.formatCompactCoolerSummary(rm5Info, mode: .max, fanPercent: 100, appMode: .turbo)
+           == "5 Pro · 18°C · TEC on · Turbo",
+           "Got \(CoolerPanelView.formatCompactCoolerSummary(rm5Info, mode: .max, fanPercent: 100, appMode: .turbo))")
+    assert(CoolerPanelView.formatTelemetry(CoolerTelemetry(coldC: 5, hotC: 32, ambientC: 0, fanRPM: nil)) == "Frio 5°C / Hot 32°C",
+           "Black Shark/Flydigi panel format must stay unchanged")
+    print("  ✅ REDMAGIC 5 Pro: 0x1011 TEC state, 0x1014/0x1015 tag 0x04 signed temp & panel without fake Hot verified")
+
+    // O. Black Shark 6 Max (BR64) TEC state: desk/table mode report + live watts
+    assert(BlackSharkDriver.br64TecActive(tableMode: true, watts: 40) == false, "Confirmed table mode must report TEC OFF")
+    assert(BlackSharkDriver.br64TecActive(tableMode: false, watts: 2) == false, "2W (fan only) must report TEC OFF")
+    assert(BlackSharkDriver.br64TecActive(tableMode: false, watts: 8) == true, "8W (Gear 1) must report TEC ON")
+    assert(BlackSharkDriver.br64TecActive(tableMode: nil, watts: 40) == true, "40W without table report must report TEC ON")
+    assert(BlackSharkDriver.br64TecActive(tableMode: nil, watts: nil) == nil, "No evidence must not claim a TEC state")
+    let tecDriver = BlackSharkDriver(profile: .blackSharkMagCooler6Max)
+    _ = tecDriver.parseUpdate([0x85, 0x07, 0x08, 0x00, 0x01])
+    if case .telemetry(let t) = tecDriver.parseUpdate([0x8B, 0x06, 0x20, 0x00, 0x0E, 0x29, 0x8A, 0x0C, 0x02, 0x0F, 0x01]) {
+        assert(t.tecActive == false, "BR64 in table mode at 2W must report TEC OFF")
+        assert(CoolerPanelView.formatTelemetry(t) == "Frio 14°C / Hot 41°C · TEC desligado · 3210 RPM · 2W",
+               "Got \(CoolerPanelView.formatTelemetry(t) ?? "nil")")
+    } else { assertionFailure("Expected BR64 telemetry") }
+    _ = tecDriver.parseUpdate([0x85, 0x07, 0x08, 0x00, 0x00])
+    if case .telemetry(let t) = tecDriver.parseUpdate([0x8B, 0x06, 0x20, 0x00, 0x05, 0x2D, 0x44, 0x16, 0x28, 0x0F, 0x01]) {
+        assert(t.tecActive == true, "BR64 active at 40W must report TEC ON")
+    } else { assertionFailure("Expected BR64 telemetry") }
+    print("  ✅ Black Shark 6 Max: TEC state from table-mode report (85 07 08) + live watts verified")
+
+    // P. REDMAGIC native "Auto" LED (Touwan light_auto = 0x01) without shifting persisted raw values
+    assert(LedEffect.off.rawValue == 0 && LedEffect.colorful.rawValue == 1 && LedEffect.breath.rawValue == 2
+           && LedEffect.stroke.rawValue == 3 && LedEffect.auto.rawValue == 4,
+           "Existing persisted LED raw values must never shift")
+    assert(LedEffect.coolerAuto.rawValue == 5 && LedEffect.coolerAuto.title == "Auto")
+    assert(!LedEffect.coolerAuto.usesPickedColor(breathStyle: .monochrome), "Native auto must not show the hue picker")
+    let autoCfgJson = "{\"appModeRaw\":\"auto\",\"ledEffectRaw\":5}".data(using: .utf8)!
+    let autoCfg = try! JSONDecoder().decode(CoolerControlConfig.self, from: autoCfgJson)
+    assert(autoCfg.ledEffect == .coolerAuto, "ledEffectRaw 5 must round-trip to .coolerAuto")
+    assert(RedMagicDriver.encodeLightPayload(effect: LedEffect.DeviceEffect.rainbow.rawValue, color: .black, is5Pro: true)
+           == [0x01, 0x00, 0x00, 0x00], "Native auto must write Touwan light_auto [01 00 00 00]")
+    print("  ✅ REDMAGIC native Auto LED (0x01 light_auto) + stable persisted LED raw values verified")
+
+    // Q. REDMAGIC 5 Pro frozen 0x1014 (live-verified 32°C with TEC on AND off): hide temperature, keep TEC state
+    assert(!RedMagicDriver.reportsLiveTemperature(profile: .magcooler5Pro), "5 Pro 0x1014 is frozen and must not be shown")
+    assert(RedMagicDriver.reportsLiveTemperature(profile: .vcCooler6Pro)
+           && RedMagicDriver.reportsLiveTemperature(profile: .magcooler8Pro),
+           "6 Pro / 8 Pro keep their official temperature telemetry")
+    let rm5TecOnly = CoolerTelemetry(coldC: 0, hotC: 0, ambientC: 0, fanRPM: nil, tecActive: true, hasPlateTemperature: false)
+    assert(CoolerPanelView.formatTelemetry(rm5TecOnly) == "TEC ligado",
+           "5 Pro panel must show only the TEC state, got \(CoolerPanelView.formatTelemetry(rm5TecOnly) ?? "nil")")
+    let rm5TecOff = CoolerTelemetry(coldC: 0, hotC: 0, ambientC: 0, fanRPM: nil, tecActive: false, hasPlateTemperature: false)
+    assert(CoolerPanelView.formatTelemetry(rm5TecOff) == "TEC desligado")
+    assert(CoolerPanelView.formatTelemetry(CoolerTelemetry(coldC: 0, hotC: 0, ambientC: 0, fanRPM: nil, hasPlateTemperature: false)) == nil,
+           "No temperature and no TEC state must yield no telemetry line")
+    let rm5TecInfo = CoolerBLEManager.ConnectedCoolerInfo(
+        id: UUID(), name: "RM Magcooler 5pro",
+        profile: .magcooler5Pro, phase: .ready,
+        mode: .max, fanPercent: 100,
+        telemetry: rm5TecOnly, lowTecEnabled: nil, mountAttached: true, supportsLowTec: false
+    )
+    assert(CoolerPanelView.formatCompactCoolerSummary(rm5TecInfo, mode: .max, fanPercent: 100, appMode: .turbo)
+           == "5 Pro · 100% · TEC on · Turbo",
+           "Got \(CoolerPanelView.formatCompactCoolerSummary(rm5TecInfo, mode: .max, fanPercent: 100, appMode: .turbo))")
+    print("  ✅ REDMAGIC 5 Pro: frozen 0x1014 hidden, hardware TEC state (0x1011) shown alone verified")
+
+    // R. MacBook Battery Monitor & Menu-Bar Battery Glyph (Build 50)
+    assert(BatteryMonitor.computePercentage(current: 54, max: 100) == 54)
+    assert(BatteryMonitor.computePercentage(current: 0, max: 100) == 0)
+    assert(BatteryMonitor.computePercentage(current: 105, max: 100) == 100, "Must clamp > 100%")
+    assert(BatteryMonitor.computePercentage(current: -5, max: 100) == 0, "Must clamp < 0%")
+    assert(BatteryMonitor.computePercentage(current: 50, max: 0) == nil, "Invalid maxCapacity=0 must yield nil")
+    assert(BatteryMonitor.signedMilliAmps(from: 18446744073709550687) == -929,
+           "Apple Silicon two's-complement InstantAmperage must decode to -929 mA")
+    assert(BatteryMonitor.signedMilliAmps(from: 2150) == 2150)
+    let dischargingW = BatteryMonitor.computeWatts(voltageMilliVolts: 11521, milliAmps: -929)
+    assert(dischargingW != nil && abs(dischargingW! - (-10.703009)) < 0.001, "Expected -10.703 W")
+    assert(BatteryMonitor.computeWatts(voltageMilliVolts: 0, milliAmps: -929) == nil, "Zero voltage must reject")
+    assert(BatteryMonitor.formatWatts(-10.703) == "-10.7W")
+    assert(BatteryMonitor.formatWatts(28.44) == "+28.4W")
+    assert(BatteryMonitor.formatWatts(-0.01) == "0.0W")
+    assert(BatteryMonitor.formatDuration(minutes: 130) == "2h10")
+    assert(BatteryMonitor.formatDuration(minutes: 60) == "1h00")
+    assert(BatteryMonitor.formatDuration(minutes: 45) == "45min")
+
+    let sampleDischarging = BatteryReading(
+        percentage: 54, isCharging: false, isPluggedIn: false, isFullyCharged: false,
+        timeRemainingMinutes: 130, powerWatts: -10.7
+    )
+    assert(BatteryMonitor.formatMenuBarPercentage(sampleDischarging) == "54%")
+    assert(BatteryMonitor.formatStatusDetail(sampleDischarging) == "54% (Descarregando · -10.7W · 2h10 rest.)",
+           "Got \(BatteryMonitor.formatStatusDetail(sampleDischarging))")
+    assert(BatteryMonitor.formatCompactCardSuffix(sampleDischarging) == "54% · -10.7W")
+
+    let sampleCharging = BatteryReading(
+        percentage: 82, isCharging: true, isPluggedIn: true, isFullyCharged: false,
+        timeRemainingMinutes: 35, powerWatts: 28.4
+    )
+    assert(BatteryMonitor.formatStatusDetail(sampleCharging) == "82% (Carregando · +28.4W · 35min p/ 100%)",
+           "Got \(BatteryMonitor.formatStatusDetail(sampleCharging))")
+    assert(BatteryMonitor.formatCompactCardSuffix(sampleCharging) == "82% · ⚡+28.4W")
+
+    let sampleFull = BatteryReading(
+        percentage: 100, isCharging: false, isPluggedIn: true, isFullyCharged: true,
+        timeRemainingMinutes: nil, powerWatts: 0.0
+    )
+    assert(BatteryMonitor.formatStatusDetail(sampleFull) == "100% (Na tomada)",
+           "Got \(BatteryMonitor.formatStatusDetail(sampleFull))")
+    assert(BatteryMonitor.formatCompactCardSuffix(sampleFull) == "100% · AC")
+
+    let sampleHold = BatteryReading(
+        percentage: 80, isCharging: false, isPluggedIn: true, isFullyCharged: false,
+        timeRemainingMinutes: nil, powerWatts: 0.0
+    )
+    assert(BatteryMonitor.formatStatusDetail(sampleHold) == "80% (Na tomada (pausado))")
+
+    // Verify glyph images render cleanly across all states and appearances
+    for reading in [sampleDischarging, sampleCharging, sampleFull,
+                    BatteryReading(percentage: 12, isCharging: false, isPluggedIn: false, isFullyCharged: false, timeRemainingMinutes: 20, powerWatts: -8.0),
+                    BatteryReading(percentage: 18, isCharging: false, isPluggedIn: false, isFullyCharged: false, timeRemainingMinutes: 35, powerWatts: -8.0),
+                    BatteryReading(percentage: 0, isCharging: false, isPluggedIn: false, isFullyCharged: false, timeRemainingMinutes: nil, powerWatts: nil)] {
+        for dark in [true, false] {
+            let img = MenuBarBatteryGlyph.image(for: reading, isDarkMenuBar: dark)
+            assert(img.size == MenuBarBatteryGlyph.size && !img.isTemplate)
+            assert(img.tiffRepresentation != nil, "Battery glyph must rasterize cleanly")
+        }
+    }
+    if let liveBat = BatteryMonitor.read() {
+        assert((0...100).contains(liveBat.percentage), "Live battery % out of range: \(liveBat.percentage)")
+        print("  ✅ BatteryMonitor live read on this Mac: \(BatteryMonitor.formatStatusDetail(liveBat))")
+    } else {
+        print("  ✅ BatteryMonitor live read: no internal battery (desktop Mac path)")
+    }
 
     print("\n🎉 ALL TESTS PASSED! Deterministic Step-Ladder, Asymmetric Hysteresis, Dwell & Velocity Bypass, Universal Condensation Safety Governor & Multi-Brand Isolation verified.")
 }

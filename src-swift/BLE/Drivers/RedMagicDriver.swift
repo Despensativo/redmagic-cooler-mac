@@ -77,10 +77,19 @@ final class RedMagicDriver: CoolerDriver {
     private var lastReadFan: UInt8?
     private var lastReportedAttached: Bool?
 
-    // Cached live telemetry fields assembled from 0x1014 / 0x1015 tags / 0x1019-101D (6 Pro / 6 Pro+ / 8 Pro)
+    // Cached live telemetry fields assembled from 0x1011 / 0x1014 / 0x1015 tags / 0x1019-101D
     private var cachedColdC: Int?
     private var cachedFanRPM: Int?
     private var cachedWatts: Int?
+    /// Hardware-confirmed TEC state from 0x1011 readback (0x02 = ON, 0x03 = OFF).
+    private var cachedTecActive: Bool?
+    private var lastLoggedTempC: Int?
+    private var lastLoggedTempAt: TimeInterval = 0
+
+    /// Slow, read-only temperature refresh for 4 Pro / 5 Pro (no continuous stream).
+    /// Only reads 0x1014 (never 0x1015/0x1016, never writes) to stay clear of the
+    /// flash-backed LED path that destabilised the 5 Pro under 2s 0x1015 polling.
+    static let slowTemperaturePollInterval: TimeInterval = 10.0
 
     private var is5Pro: Bool {
         profile.id.contains("5pro") || profile.modelName.contains("5 Pro")
@@ -122,6 +131,14 @@ final class RedMagicDriver: CoolerDriver {
         profile.brand == "REDMAGIC" && (profile.id.contains("6pro") || profile.id.contains("8pro"))
     }
 
+    /// Whether `0x1014` / `0x1015` tag `0x04` carries a live temperature worth showing.
+    /// Verified live on the REDMAGIC 5 Pro (PA3136, FW V119): it stays at 32°C (0x20) both while the
+    /// TEC is cooling and after 0x1011 = 0x03 with the fan stopped and the plate warmer than ambient.
+    /// In Touwan it only feeds the "Automático" light bands, never a numeric readout.
+    static func reportsLiveTemperature(profile: DeviceProfile) -> Bool {
+        !(profile.id.contains("5pro") || profile.modelName.contains("5 Pro"))
+    }
+
     init(profile: DeviceProfile) {
         self.profile = profile
     }
@@ -161,16 +178,29 @@ final class RedMagicDriver: CoolerDriver {
         }
 
         // Seed initial hardware status once (mode & fan are authoritatively pushed by AppDelegate.onConnected()).
+        // Official Touwan `Jacket3ManagerV2.onConnected` queries Hall (0x1011 TEC state) and
+        // Temperature (0x1014) on EVERY REDMAGIC model, including 4 Pro / 5 Pro.
         if let statusChar, statusChar.properties.contains(.read) {
             peripheral.readValue(for: statusChar)
         }
         if let lightChar, lightChar.properties.contains(.read) {
             peripheral.readValue(for: lightChar)
         }
-        if profile.hasTelemetryStream {
+        if let modeChar, modeChar.properties.contains(.read) {
+            peripheral.readValue(for: modeChar)
+        }
+        // 0x1014 is only trusted where it really moves. On the 5 Pro (FW V119) it was verified
+        // frozen at 32°C (raw 0x20) with the TEC cooling AND with the TEC off and the plate warm,
+        // so it is neither read nor polled there.
+        if Self.reportsLiveTemperature(profile: profile) {
             if let tempChar, tempChar.properties.contains(.read) {
                 peripheral.readValue(for: tempChar)
             }
+            if !profile.hasTelemetryStream, tempChar != nil {
+                startSlowTemperaturePolling()
+            }
+        }
+        if profile.hasTelemetryStream {
             if is8Pro {
                 if let fanRpmChar, fanRpmChar.properties.contains(.read) {
                     peripheral.readValue(for: fanRpmChar)
@@ -181,6 +211,17 @@ final class RedMagicDriver: CoolerDriver {
             }
             startPolling()
         }
+    }
+
+    private func startSlowTemperaturePolling() {
+        telemetryPollTimer?.invalidate()
+        let timer = Timer(timeInterval: Self.slowTemperaturePollInterval, repeats: true) { [weak self] _ in
+            guard let self, let peripheral = self.peripheral,
+                  let tempChar = self.tempChar, tempChar.properties.contains(.read) else { return }
+            peripheral.readValue(for: tempChar)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        telemetryPollTimer = timer
     }
 
     private func startPolling() {
@@ -289,6 +330,13 @@ final class RedMagicDriver: CoolerDriver {
                 lastWrittenMode = mode
                 EventLogger.record("REDMAGIC — writing mode 0x\(String(format: "%02X", rawByte)) to 1011")
                 peripheral.writeValue(Data([rawByte]), for: modeChar, type: .withResponse)
+                // Confirm the TEC state straight from hardware (read-only 0x1011 readback).
+                if modeChar.properties.contains(.read) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self, weak peripheral] in
+                        guard let self, let peripheral, let modeChar = self.modeChar else { return }
+                        peripheral.readValue(for: modeChar)
+                    }
+                }
             } else {
                 EventLogger.record("REDMAGIC — apply error: modeChar is nil")
             }
@@ -347,7 +395,8 @@ final class RedMagicDriver: CoolerDriver {
         // Verified directly from official CN Touwan APK (V3.4.0.202610301050, C7291f0.java — shared
         // across Jacket4, Jacket5, Jacket6, Jacket6Pro, Jacket6ProPlus, and Jacket8Pro) and
         // live hardware validation on REDMAGIC 5 Pro (PA3136, FW FV1B.3.6.8 / V119):
-        //   0x01 00 00 00 = Rainbow (light_colorful)
+        //   0x01 00 00 00 = Touwan "Automático" (light_auto): MCU-driven colours from its own 0x1014
+        //                   temperature (bands < 18 / 18–24 / >= 25 °C); shown as Rainbow and Auto in our UI
         //   0x02 00 00 00 = Colorful Breath (light_breathe full)
         //   0x03 R  G  B  = Monochrome Breath (light_breathe single)
         //   0x04 R  G  B  = Solid / Always On (light_all_on)
@@ -435,14 +484,36 @@ final class RedMagicDriver: CoolerDriver {
     }
 
     private func makeTelemetrySnapshot() -> CoolerTelemetry? {
-        guard cachedColdC != nil || cachedFanRPM != nil || cachedWatts != nil else { return nil }
+        guard cachedColdC != nil || cachedFanRPM != nil || cachedWatts != nil || cachedTecActive != nil else { return nil }
         return CoolerTelemetry(
             coldC: cachedColdC ?? 0,
             hotC: 0,
             ambientC: 0,
             fanRPM: cachedFanRPM,
-            watts: cachedWatts
+            watts: cachedWatts,
+            tecActive: cachedTecActive,
+            hasPlateTemperature: cachedColdC != nil
         )
+    }
+
+    /// Decodes a 0x1011 readback into the hardware TEC state (`0x02` = ON, `0x03` = OFF).
+    static func decodeTecActive(rawMode: UInt8) -> Bool? {
+        switch rawMode {
+        case 0x02: return true
+        case 0x03: return false
+        default:   return nil
+        }
+    }
+
+    private func recordTemperature(_ tempC: Int, source: String, raw: UInt8) {
+        cachedColdC = tempC
+        let now = Date().timeIntervalSince1970
+        // Log on every change, plus a once-a-minute heartbeat so steady readings remain provable.
+        if lastLoggedTempC != tempC || now - lastLoggedTempAt >= 60.0 {
+            lastLoggedTempC = tempC
+            lastLoggedTempAt = now
+            EventLogger.record("REDMAGIC — temp \(source): \(tempC)°C (raw 0x\(String(format: "%02X", raw)))")
+        }
     }
 
     func handleCharacteristicUpdate(characteristic: CBCharacteristic, peripheral: CBPeripheral) -> DriverUpdate {
@@ -455,16 +526,29 @@ final class RedMagicDriver: CoolerDriver {
         if uuidStr.contains("1011") {
             let raw = bytes[0]
             EventLogger.record("REDMAGIC — mode readback on 1011: 0x\(String(format: "%02X", raw))")
+            let liveTemperature = Self.reportsLiveTemperature(profile: profile)
+            if let tec = Self.decodeTecActive(rawMode: raw) {
+                cachedTecActive = tec
+                // Models with a live 0x1014 piggy-back the TEC state on a fresh temperature read.
+                if liveTemperature, let tempChar, tempChar.properties.contains(.read) {
+                    peripheral.readValue(for: tempChar)
+                }
+            }
+            let resolvedMode: CoolingMode
             if raw == 0x03 {
-                return .mode(.off)
+                resolvedMode = .off
+            } else if let lastWrittenMode, lastWrittenMode.isOn {
+                // Binary ON (0x02) — preserve logical tier commanded rather than clobbering .low/.max.
+                resolvedMode = lastWrittenMode
+            } else {
+                let fan = lastReadFan ?? lastWrittenFan ?? 60
+                resolvedMode = (fan >= 85) ? .max : (fan >= 65 ? .medium : .low)
             }
-            // Binary ON (0x02) — preserve logical tier commanded rather than clobbering .low/.max.
-            if let lastWrittenMode, lastWrittenMode.isOn {
-                return .mode(lastWrittenMode)
+            // 5 Pro: no trustworthy temperature, so deliver the hardware TEC state directly.
+            if !liveTemperature, cachedTecActive != nil, let snap = makeTelemetrySnapshot() {
+                return .modeWithTelemetry(resolvedMode, snap)
             }
-            let fan = lastReadFan ?? lastWrittenFan ?? 60
-            let inferred: CoolingMode = (fan >= 85) ? .max : (fan >= 65 ? .medium : .low)
-            return .mode(inferred)
+            return .mode(resolvedMode)
         }
 
         // 2. Fan speed readback (0x1012)
@@ -483,9 +567,9 @@ final class RedMagicDriver: CoolerDriver {
 
         // 3. Cold-plate temperature readback (0x1014)
         if uuidStr.contains("1014") {
+            guard Self.reportsLiveTemperature(profile: profile) else { return .none }
             let tempC = Self.decodeTemperatureC(rawByte: bytes[0], profile: profile)
-            cachedColdC = tempC
-            EventLogger.record("REDMAGIC — temp readback on 1014: \(tempC)°C (raw 0x\(String(format: "%02X", bytes[0])))")
+            recordTemperature(tempC, source: "readback on 1014", raw: bytes[0])
             if let snap = makeTelemetrySnapshot() {
                 return .telemetry(snap)
             }
@@ -501,9 +585,13 @@ final class RedMagicDriver: CoolerDriver {
                 lastReadFan = decoded
                 return .fan(decoded)
 
-            case 0x04 where bytes.count >= 2 && !is5Pro:
-                // Official tagged temperature notification on 4 Pro / 6 Pro / 6 Pro+ / 8 Pro
-                cachedColdC = Self.decodeTemperatureC(rawByte: bytes[1], profile: profile)
+            case 0x04 where bytes.count >= 2:
+                // Official tagged temperature notification (C5312d tag 4 -> onTemperature). Ignored on
+                // the 5 Pro, where the value is frozen. A bare 1-byte `0x04` remains the 5 Pro
+                // magnet-cutoff event handled below.
+                guard Self.reportsLiveTemperature(profile: profile) else { return .none }
+                let tempC = Self.decodeTemperatureC(rawByte: bytes[1], profile: profile)
+                recordTemperature(tempC, source: "status tag 0x04 on 1015", raw: bytes[1])
                 if let snap = makeTelemetrySnapshot() {
                     return .telemetry(snap)
                 }
@@ -602,6 +690,9 @@ final class RedMagicDriver: CoolerDriver {
         cachedColdC = nil
         cachedFanRPM = nil
         cachedWatts = nil
+        cachedTecActive = nil
+        lastLoggedTempC = nil
+        lastLoggedTempAt = 0
         modeChar = nil
         fanChar = nil
         lightChar = nil

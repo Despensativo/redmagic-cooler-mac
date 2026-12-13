@@ -210,7 +210,7 @@ final class HeroBannerView: NSView {
     init() {
         let cardW = UIStyle.menuWidth // 330
 
-        // Primary foreground card: Step-Ladder Autopilot v3.1
+        // Primary foreground card: Step-Ladder Autopilot v3.2
         let status1 = StatusCardView(width: cardW)
         status1.update(StatusCardView.ViewModel(
             dieTempC: 52.0,
@@ -333,7 +333,7 @@ final class HeroBannerView: NSView {
             .foregroundColor: NSColor(calibratedRed: 0.35, green: 0.85, blue: 1.0, alpha: 1.0),
             .kern: 0.5
         ]
-        let badgeStr = NSAttributedString(string: "NATIVE MACOS MENU BAR APP · v3.1", attributes: badgeAttrs)
+        let badgeStr = NSAttributedString(string: "NATIVE MACOS MENU BAR APP · v3.2", attributes: badgeAttrs)
         let pillRect = NSRect(x: leftX + 62, y: y + 10, width: badgeStr.size().width + 28, height: 28)
         NSColor(white: 1.0, alpha: 0.07).setFill()
         let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 14, yRadius: 14)

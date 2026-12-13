@@ -114,7 +114,8 @@ final class LedController {
             ble.setLight(effect: LedEffect.DeviceEffect.off.rawValue)
             lastWrittenColor = .black
 
-        case .colorful:
+        case .colorful, .coolerAuto:
+            // `.coolerAuto` is the REDMAGIC native auto light, which shares byte 0x01.
             ble.setLight(effect: LedEffect.DeviceEffect.rainbow.rawValue)
             lastWrittenColor = nil // device-driven animation
 

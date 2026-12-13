@@ -1,4 +1,4 @@
-# Diretrizes do Projeto — Smart Cooler Control (`v3.1`)
+# Diretrizes do Projeto — Smart Cooler Control (`v3.2`)
 
 ## 1. Topologia Dual e Runtime
 

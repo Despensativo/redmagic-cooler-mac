@@ -51,12 +51,95 @@ enum AutoProfile: String, CaseIterable {
     var caption: String {
         switch self {
         case .stepLadder:
-            return "Deterministic 4-stage ladder (40°/46°/52°/58°C) with anti-chattering dwell and safety."
+            return "Deterministic 4-stage ladder (40°/46°/52°/58°C; 40W+: 40°/50°/60°/>70°C) with anti-chattering dwell and safety."
         case .balanced:
             return "Quiet min power below threshold. Progressive ramp up to 100% when threshold is reached."
         case .smartMax:
             return "Quiet min power below threshold. Immediate 100% max boost when threshold is reached."
         }
+    }
+}
+
+/// Cooling curve profile selected by the cooler's rated TEC power.
+/// Coolers rated `< 40W` keep the classic `40°/46°/52°/58°C` ladder, while
+/// `40W+` coolers (e.g. Black Shark 6 Max 40W, REDMAGIC 6 Pro+ 40W, OnePlus 45W)
+/// run a quieter `40°/50°/60°/>70°C` curve so 40W peak engages strictly above 70°C.
+enum StepLadderCurve: Equatable, Hashable {
+    case standard
+    case highPower40W
+
+    static func forProfile(_ profile: DeviceProfile?) -> StepLadderCurve {
+        guard let profile else { return .standard }
+        return forRatedWatts(profile.ratedWatts)
+    }
+
+    static func forRatedWatts(_ ratedWatts: Int) -> StepLadderCurve {
+        ratedWatts >= Config.Autopilot.highPowerWattsThreshold ? .highPower40W : .standard
+    }
+
+    var tier1TriggerC: Double {
+        switch self {
+        case .standard:     return Config.Autopilot.tier1TriggerC
+        case .highPower40W: return Config.Autopilot.highPowerTier1TriggerC
+        }
+    }
+
+    var tier2TriggerC: Double {
+        switch self {
+        case .standard:     return Config.Autopilot.tier2TriggerC
+        case .highPower40W: return Config.Autopilot.highPowerTier2TriggerC
+        }
+    }
+
+    var tier3TriggerC: Double {
+        switch self {
+        case .standard:     return Config.Autopilot.tier3TriggerC
+        case .highPower40W: return Config.Autopilot.highPowerTier3TriggerC
+        }
+    }
+
+    var tier4TriggerC: Double {
+        switch self {
+        case .standard:     return Config.Autopilot.tier4TriggerC
+        case .highPower40W: return Config.Autopilot.highPowerTier4TriggerC
+        }
+    }
+
+    /// On 40W+ coolers, Tier 4 (40W / 100% Max) engages strictly ABOVE 70.0°C (`dieC > 70.0`).
+    var tier4StrictGreater: Bool {
+        self == .highPower40W
+    }
+
+    var tier1ReleaseC: Double {
+        switch self {
+        case .standard:     return Config.Autopilot.tier1ReleaseC
+        case .highPower40W: return Config.Autopilot.highPowerTier1ReleaseC
+        }
+    }
+
+    var tier2ReleaseC: Double {
+        switch self {
+        case .standard:     return Config.Autopilot.tier2ReleaseC
+        case .highPower40W: return Config.Autopilot.highPowerTier2ReleaseC
+        }
+    }
+
+    var tier3ReleaseC: Double {
+        switch self {
+        case .standard:     return Config.Autopilot.tier3ReleaseC
+        case .highPower40W: return Config.Autopilot.highPowerTier3ReleaseC
+        }
+    }
+
+    var tier4ReleaseC: Double {
+        switch self {
+        case .standard:     return Config.Autopilot.tier4ReleaseC
+        case .highPower40W: return Config.Autopilot.highPowerTier4ReleaseC
+        }
+    }
+
+    func triggersTier4(at dieC: Double) -> Bool {
+        tier4StrictGreater ? (dieC > tier4TriggerC) : (dieC >= tier4TriggerC)
     }
 }
 
@@ -122,6 +205,7 @@ final class AutopilotPolicy {
 
     // ── State ────────────────────────────────────────────────────────────────
 
+    let curve: StepLadderCurve
     private(set) var currentTier: CoolingTier = .standby
     private(set) var isStandby: Bool = true
     private(set) var profile: AutoProfile = .stepLadder
@@ -136,24 +220,26 @@ final class AutopilotPolicy {
     private var pendingWakeStartTime: TimeInterval = 0
 
     // Configuration / Compatibility
-    private(set) var engageC: Double = Config.Autopilot.tier1TriggerC
-    private(set) var shutoffC: Double = Config.Autopilot.tier1ReleaseC
+    private(set) var engageC: Double
+    private(set) var shutoffC: Double
     private(set) var minFanPercent: UInt8 = 40
     private(set) var hysteresisC: Double = Config.Autopilot.hysteresisC
 
     /// The temperature the Mac must reach to exit Standby and resume active cooling.
     var wakeThresholdC: Double {
-        return Config.Autopilot.tier1TriggerC
+        return curve.tier1TriggerC
     }
 
-    init(engageC: Double = Config.Autopilot.tier1TriggerC,
-         shutoffC: Double = Config.Autopilot.tier1ReleaseC,
+    init(curve: StepLadderCurve = .standard,
+         engageC: Double? = nil,
+         shutoffC: Double? = nil,
          minFanPercent: UInt8 = 40,
          dwell: TimeInterval = Config.Autopilot.stepDownDwellSeconds,
          hysteresisC: Double = Config.Autopilot.hysteresisC,
          shutoffFloorC: Double? = nil) {
-        self.engageC = engageC
-        self.shutoffC = shutoffC
+        self.curve = curve
+        self.engageC = engageC ?? curve.tier1TriggerC
+        self.shutoffC = shutoffC ?? curve.tier1ReleaseC
         self.minFanPercent = minFanPercent.clamped(to: 40...100)
         self.hysteresisC = hysteresisC
     }
@@ -199,47 +285,47 @@ final class AutopilotPolicy {
     /// Calculates which tier the temperature qualifies for, respecting asymmetric hysteresis.
     func candidateTier(for dieC: Double, current: CoolingTier) -> CoolingTier {
         // Step-Up Triggers: Any temperature crossing an upper threshold qualifies immediately
-        if dieC >= Config.Autopilot.tier4TriggerC {
+        if curve.triggersTier4(at: dieC) {
             return .tier4_turbo
         }
-        if dieC >= Config.Autopilot.tier3TriggerC && current < .tier4_turbo {
+        if dieC >= curve.tier3TriggerC && current < .tier4_turbo {
             return .tier3_high
         }
-        if dieC >= Config.Autopilot.tier2TriggerC && current < .tier3_high {
+        if dieC >= curve.tier2TriggerC && current < .tier3_high {
             return .tier2_med
         }
-        if dieC >= Config.Autopilot.tier1TriggerC && current < .tier2_med {
+        if dieC >= curve.tier1TriggerC && current < .tier2_med {
             return .tier1_low
         }
 
         // Asymmetric Step-Down Release Thresholds:
         if current == .tier4_turbo {
-            if dieC >= Config.Autopilot.tier4ReleaseC { return .tier4_turbo }
-            if dieC >= Config.Autopilot.tier3ReleaseC { return .tier3_high }
-            if dieC >= Config.Autopilot.tier2ReleaseC { return .tier2_med }
-            if dieC >= Config.Autopilot.tier1ReleaseC { return .tier1_low }
+            if dieC >= curve.tier4ReleaseC { return .tier4_turbo }
+            if dieC >= curve.tier3ReleaseC { return .tier3_high }
+            if dieC >= curve.tier2ReleaseC { return .tier2_med }
+            if dieC >= curve.tier1ReleaseC { return .tier1_low }
             return .standby
         }
 
         if current == .tier3_high {
-            if dieC >= Config.Autopilot.tier3ReleaseC { return .tier3_high }
-            if dieC >= Config.Autopilot.tier2ReleaseC { return .tier2_med }
-            if dieC >= Config.Autopilot.tier1ReleaseC { return .tier1_low }
+            if dieC >= curve.tier3ReleaseC { return .tier3_high }
+            if dieC >= curve.tier2ReleaseC { return .tier2_med }
+            if dieC >= curve.tier1ReleaseC { return .tier1_low }
             return .standby
         }
 
         if current == .tier2_med {
-            if dieC >= Config.Autopilot.tier2ReleaseC { return .tier2_med }
-            if dieC >= Config.Autopilot.tier1ReleaseC { return .tier1_low }
+            if dieC >= curve.tier2ReleaseC { return .tier2_med }
+            if dieC >= curve.tier1ReleaseC { return .tier1_low }
             return .standby
         }
 
         if current == .tier1_low {
-            if dieC >= Config.Autopilot.tier1ReleaseC { return .tier1_low }
+            if dieC >= curve.tier1ReleaseC { return .tier1_low }
             return .standby
         }
 
-        // Current is Standby: holds Standby until dieC >= tier1TriggerC (40°C)
+        // Current is Standby: holds Standby until dieC >= curve.tier1TriggerC (40°C)
         return .standby
     }
 
@@ -304,9 +390,9 @@ final class AutopilotPolicy {
             // Standby -> Tier 1 Anti-Spike Dwell:
             // Require temperature >= 40.0°C to be confirmed for standbyWakeDwellSeconds (4.0s)
             // before waking the cooler, rejecting transient 1-second micro-spikes on idle Mac.
-            // Urgent heat (>= 46°C or .serious/.critical) bypasses dwell immediately.
+            // Urgent heat (>= tier2TriggerC or .serious/.critical) bypasses dwell immediately.
             let isStandbyToTier1 = (currentTier == .standby && candidate == .tier1_low)
-            let isUrgent = (dieC >= Config.Autopilot.tier2TriggerC || thermalState == .serious || thermalState == .critical)
+            let isUrgent = (dieC >= curve.tier2TriggerC || thermalState == .serious || thermalState == .critical)
 
             if isStandbyToTier1 && !isUrgent {
                 if pendingWakeStartTime == 0 {

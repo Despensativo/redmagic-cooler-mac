@@ -100,6 +100,28 @@ final class ModeSwitchView: SegmentedRowView {
     }
 }
 
+/// Black Shark 6 Max (BR64) Turbo sub-mode picker, shown only while Turbo is active on a 6 Max.
+/// Lets the user choose between full 40W peak (`Custom Gear 5`, `0x04 0x05`) and the cooler's
+/// factory default `Overclock` firmware preset (`0x01 0x00`, ~25W MCU-regulated curve).
+final class TurboPresetPickerView: SegmentedRowView {
+
+    var onSelect: ((TurboPreset) -> Void)?
+
+    init(width: CGFloat) {
+        super.init(width: width, title: "Modo Turbo (6 Max)",
+                   labels: ["40W Máx (Gear 5)", "Overclock Nativo"])
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func setPreset(_ preset: TurboPreset) {
+        control.selectedSegment = (preset == .nativeOverclock) ? 1 : 0
+    }
+
+    override func segmentChanged() {
+        onSelect?(control.selectedSegment == 1 ? .nativeOverclock : .maxPower)
+    }
+}
+
 /// LED effect picker.
 final class LedEffectPickerView: SegmentedRowView {
 
@@ -115,6 +137,14 @@ final class LedEffectPickerView: SegmentedRowView {
 
     func setSelected(_ effect: LedEffect) {
         control.selectedSegment = effect.rawValue
+    }
+
+    /// The native cooler "Auto" light exists only on REDMAGIC; grey it out otherwise.
+    func setCoolerAutoAvailable(_ available: Bool) {
+        let index = LedEffect.coolerAuto.rawValue
+        if control.isEnabled(forSegment: index) != available {
+            control.setEnabled(available, forSegment: index)
+        }
     }
 
     override func segmentChanged() {
@@ -273,6 +303,76 @@ final class MultiCoolerToggleView: PanelRowView {
     func setEnabled(_ enabled: Bool) {
         control.isEnabled = enabled
         alphaValue = enabled ? 1.0 : 0.6
+    }
+
+    @objc private func segmentChanged() {
+        onToggle?(control.selectedSegment == 1)
+    }
+}
+
+/// Settings toggle showing the MacBook's battery glyph and percentage in the top menu bar.
+final class MenuBarBatteryToggleView: PanelRowView {
+
+    var onToggle: ((Bool) -> Void)?
+
+    static let height: CGFloat = 40
+
+    private let titleLabel = NSTextField(labelWithString: "Bateria na barra")
+    private let subtitleLabel = NSTextField(labelWithString: "Ícone e % ao lado da temperatura")
+    private let control: NSSegmentedControl
+
+    init(width: CGFloat) {
+        control = NSSegmentedControl(labels: ["Off", "On"],
+                                     trackingMode: .selectOne,
+                                     target: nil, action: nil)
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: Self.height))
+        autoresizingMask = .width
+
+        let hPad = UIStyle.panelContentX
+        let segWidth: CGFloat = 86
+        let textWidth = max(width - hPad * 2 - segWidth - 10, 60)
+
+        titleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.frame = NSRect(x: hPad, y: 7, width: textWidth, height: 14)
+        addSubview(titleLabel)
+
+        subtitleLabel.font = NSFont.systemFont(ofSize: 9.5, weight: .regular)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.frame = NSRect(x: hPad, y: 22, width: textWidth, height: 12)
+        addSubview(subtitleLabel)
+
+        control.segmentStyle = .automatic
+        control.segmentDistribution = .fillEqually
+        control.selectedSegment = 1
+        control.target = self
+        control.action = #selector(segmentChanged)
+        control.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        control.frame = NSRect(x: width - hPad - segWidth, y: (Self.height - 24) / 2,
+                               width: segWidth, height: 24)
+        control.autoresizingMask = .minXMargin
+        addSubview(control)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var isFlipped: Bool { true }
+
+    func setOn(_ enabled: Bool) {
+        control.selectedSegment = enabled ? 1 : 0
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        control.isEnabled = enabled
+        alphaValue = enabled ? 1.0 : 0.6
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let pad = UIStyle.panelContentX
+        NSColor.separatorColor.withAlphaComponent(0.14).setFill()
+        NSRect(x: pad, y: 0, width: bounds.width - pad * 2, height: 1).fill()
     }
 
     @objc private func segmentChanged() {

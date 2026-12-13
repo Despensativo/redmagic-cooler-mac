@@ -10,10 +10,12 @@ final class CoolerPanelView: PanelRowView {
         case manualStaysOn
         case powerSwitchOff
         case insufficientPower
+        case hotSideThrottled(hotC: Int, capLabel: String)
         case autoWaiting(shutoffC: Int)
         case manualTimedOut
         case safetyIntercepted(cutoffC: Double, rearmC: Double)
         case turboMax
+        case turboNativeOverclock
 
         var text: String {
             switch self {
@@ -21,66 +23,92 @@ final class CoolerPanelView: PanelRowView {
             case .manualStaysOn:         return "Modo Manual contínuo"
             case .powerSwitchOff:        return "Chave de energia desligada ou ocioso"
             case .insufficientPower:     return "Fonte < 30W — use carregador USB-PD mais forte"
+            case .hotSideThrottled(let hotC, let capLabel):
+                return "Hot \(hotC)°C — reduzido p/ \(capLabel) (evita corte 60°C)"
             case .autoWaiting(let shut): return "Standby: Mac abaixo de \(shut)°C"
             case .manualTimedOut:        return "Auto-off encerrou o resfriamento manual"
             case .safetyIntercepted(let cutoff, let rearm):
                 return "🛡️ Corte de segurança: < \(Int(round(cutoff)))°C (retoma ≥ \(Int(round(rearm)))°C)"
             case .turboMax:
                 return "Turbo Boost 100% (Proteção < 36°C ativa)"
+            case .turboNativeOverclock:
+                return "Overclock Nativo BR64 (Proteção < 36°C ativa)"
             }
         }
 
         var symbol: String {
             switch self {
-            case .switching:         return "arrow.triangle.2.circlepath"
+            case .switching:            return "arrow.triangle.2.circlepath"
             case .manualStaysOn,
-                 .manualTimedOut:    return "exclamationmark.triangle"
-            case .powerSwitchOff:    return "power.circle.fill"
-            case .insufficientPower: return "bolt.trianglebadge.exclamationmark"
-            case .autoWaiting:       return "thermometer.medium"
-            case .safetyIntercepted: return "shield.fill"
-            case .turboMax:          return "bolt.fill"
+                 .manualTimedOut:       return "exclamationmark.triangle"
+            case .powerSwitchOff:       return "power.circle.fill"
+            case .insufficientPower:    return "bolt.trianglebadge.exclamationmark"
+            case .hotSideThrottled:     return "flame.fill"
+            case .autoWaiting:          return "thermometer.medium"
+            case .safetyIntercepted:    return "shield.fill"
+            case .turboMax:             return "bolt.fill"
+            case .turboNativeOverclock: return "flame.fill"
             }
         }
 
         var tint: NSColor {
             switch self {
-            case .switching:         return .systemBlue
+            case .switching:            return .systemBlue
             case .powerSwitchOff,
-                 .insufficientPower: return .systemOrange
+                 .insufficientPower,
+                 .turboNativeOverclock: return .systemOrange
+            case .hotSideThrottled(let hotC, _):
+                return hotC >= Config.Safety.hotSideEmergencyEscalateC ? .systemRed : .systemOrange
             case .manualStaysOn,
-                 .manualTimedOut:    return .labelColor
-            case .autoWaiting:       return .secondaryLabelColor
-            case .safetyIntercepted: return .systemTeal
-            case .turboMax:          return .systemRed
+                 .manualTimedOut:       return .labelColor
+            case .autoWaiting:          return .secondaryLabelColor
+            case .safetyIntercepted:    return .systemTeal
+            case .turboMax:             return .systemRed
             }
         }
     }
 
     static func formatTelemetry(_ telemetry: CoolerTelemetry?) -> String? {
         guard let telemetry else { return nil }
-        var parts = ["Frio \(telemetry.coldC)°C / Hot \(telemetry.hotC)°C"]
+        var parts: [String] = []
+        if telemetry.hasPlateTemperature {
+            // REDMAGIC coolers have no hot-side thermistor (hotC == 0): never show a fake "Hot 0°C".
+            parts.append(telemetry.hotC != 0
+                ? "Frio \(telemetry.coldC)°C / Hot \(telemetry.hotC)°C"
+                : "Sensor \(telemetry.coldC)°C")
+        }
+        if let tec = telemetry.tecActive {
+            parts.append(tec ? "TEC ligado" : "TEC desligado")
+        }
         if let rpm = telemetry.fanRPM, rpm > 0 {
             parts.append("\(rpm) RPM")
         }
         if let watts = telemetry.watts {
             parts.append("\(watts)W")
         }
-        return parts.joined(separator: " · ")
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     static func formatCompactCoolerSummary(_ info: CoolerBLEManager.ConnectedCoolerInfo,
                                            mode: CoolingMode,
                                            fanPercent: UInt8,
-                                           appMode: AppMode? = nil) -> String {
+                                           appMode: AppMode? = nil,
+                                           turboPreset: TurboPreset? = nil) -> String {
         let shortName = CoolerConfigStore.shortModelName(for: info.profile)
         var parts: [String] = []
         if let t = info.telemetry {
-            parts.append("\(t.coldC)°C/\(t.hotC)°C")
+            if t.hasPlateTemperature {
+                parts.append(t.hotC != 0 ? "\(t.coldC)°C/\(t.hotC)°C" : "\(t.coldC)°C")
+            } else {
+                parts.append(mode.isOn ? "\(fanPercent)%" : "Standby")
+            }
             if let watts = t.watts {
                 parts.append("\(watts)W")
             } else if let rpm = t.fanRPM, rpm > 0 {
                 parts.append("\(rpm) RPM")
+            }
+            if let tec = t.tecActive {
+                parts.append(tec ? "TEC on" : "TEC off")
             }
         } else {
             parts.append(mode.isOn ? "\(fanPercent)%" : "Standby")
@@ -89,7 +117,9 @@ final class CoolerPanelView: PanelRowView {
             switch appMode {
             case .auto:   parts.append("Auto")
             case .manual: parts.append(mode.isOn ? "Manual" : "Off")
-            case .turbo:  parts.append("Turbo")
+            case .turbo:
+                let isNativeOC = info.supportsNativeOverclock && (turboPreset == .nativeOverclock)
+                parts.append(isNativeOC ? "Overclock" : "Turbo")
             }
         }
         return "\(shortName) · \(parts.joined(separator: " · "))"
@@ -101,6 +131,7 @@ final class CoolerPanelView: PanelRowView {
         var deviceModelName: String?
         var connectedCoolers: [CoolerBLEManager.ConnectedCoolerInfo] = []
         var coolerAppModes: [UUID: AppMode] = [:]
+        var coolerTurboPresets: [UUID: TurboPreset] = [:]
         var selectedTarget: ControlTarget = .all
         var telemetry: CoolerTelemetry?
         var mode: CoolingMode = .off
@@ -387,7 +418,8 @@ final class CoolerPanelView: PanelRowView {
                 cooler,
                 mode: cooler.mode,
                 fanPercent: cooler.fanPercent,
-                appMode: model.coolerAppModes[cooler.id]
+                appMode: model.coolerAppModes[cooler.id],
+                turboPreset: model.coolerTurboPresets[cooler.id]
             )
 
             let textWidth = max(removeRect.minX - pad - 6, 1)

@@ -64,7 +64,7 @@ Generic 10W–15W smartphone coolers lack the thermal pump capacity to penetrate
 
 ## 🚀 Key Features
 
-### 🧠 Deterministic 4-Stage Step-Ladder Autopilot (v3.1)
+### 🧠 Deterministic 4-Stage Step-Ladder Autopilot (v3.2)
 - **Engineered for Apple Silicon:** Replaces unpredictable continuous curves with 4 deterministic stages calibrated for M1–M4 thermal dynamics:
   - **Standby (< 40°C):** 0% fan / 0W TEC during quiet idle tasks.
   - **Tier 1 — Quiet (≥ 40°C):** 40% fan (`.low`) with release below 38°C.

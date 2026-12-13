@@ -17,6 +17,7 @@ final class StatusCardView: PanelRowView {
         var gpuTempC: Double? = nil
         var socTempC: Double? = nil
         var batteryTempC: Double? = nil
+        var battery: BatteryReading? = nil
         var storageTempC: Double? = nil
         var history: ThermalHistorySnapshot? = nil
         var cpuMHz: Int? = nil
@@ -64,7 +65,7 @@ final class StatusCardView: PanelRowView {
     private static let rowStatFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
 
     private static let versionText: String? =
-        "v\((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "3.1")"
+        "v\((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "3.2")"
 
     init(width: CGFloat) {
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: Self.compactHeight))
@@ -103,7 +104,15 @@ final class StatusCardView: PanelRowView {
             tipParts.append(s)
         }
         if let soc = model.socTempC { tipParts.append("SoC: \(String(format: "%.1f°C", soc))") }
-        if let bat = model.batteryTempC { tipParts.append("Bateria: \(String(format: "%.1f°C", bat))") }
+        if let bat = model.batteryTempC {
+            if let b = model.battery {
+                tipParts.append("Bateria: \(String(format: "%.1f°C", bat)) · \(BatteryMonitor.formatStatusDetail(b))")
+            } else {
+                tipParts.append("Bateria: \(String(format: "%.1f°C", bat))")
+            }
+        } else if let b = model.battery {
+            tipParts.append("Bateria: \(BatteryMonitor.formatStatusDetail(b))")
+        }
         if let ssd = model.storageTempC { tipParts.append("SSD: \(String(format: "%.1f°C", ssd))") }
         if let ane = model.ane, ane.isSupported {
             let status = FrequencyMonitor.formatANEStatus(ane)
@@ -171,7 +180,8 @@ final class StatusCardView: PanelRowView {
             rows.append(TableRow(label: label, stats: s, kind: .gpu))
         }
         if let s = resolve(model.history?.battery, fallback: model.batteryTempC) {
-            rows.append(TableRow(label: "Bateria", stats: s, kind: .battery))
+            let label = model.battery.map { "Bateria · \(BatteryMonitor.formatCompactCardSuffix($0))" } ?? "Bateria"
+            rows.append(TableRow(label: label, stats: s, kind: .battery))
         }
         if let s = resolve(model.history?.storage, fallback: model.storageTempC) {
             rows.append(TableRow(label: "SSD", stats: s, kind: .storage))

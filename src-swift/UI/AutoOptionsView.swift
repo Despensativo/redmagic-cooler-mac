@@ -19,15 +19,27 @@ final class AutoOptionsView: PanelRowView {
         let fanText: String
     }
 
-    private static let milestones: [Milestone] = [
+    private static let standardMilestones: [Milestone] = [
         Milestone(tier: .tier1_low,   tempText: "≥ 40°", fanText: "40% Quiet"),
         Milestone(tier: .tier2_med,   tempText: "≥ 46°", fanText: "60% Med"),
         Milestone(tier: .tier3_high,  tempText: "≥ 52°", fanText: "80% Boost"),
         Milestone(tier: .tier4_turbo, tempText: "≥ 58°", fanText: "100% Max"),
     ]
 
+    private static let highPowerMilestones: [Milestone] = [
+        Milestone(tier: .tier1_low,   tempText: "≥ 40°", fanText: "40% Quiet"),
+        Milestone(tier: .tier2_med,   tempText: "≥ 50°", fanText: "60% Med"),
+        Milestone(tier: .tier3_high,  tempText: "≥ 60°", fanText: "80% Boost"),
+        Milestone(tier: .tier4_turbo, tempText: "> 70°", fanText: "100% Max"),
+    ]
+
     private var currentTier: CoolingTier = .standby
     private var isSafetyActive: Bool = false
+    private var curve: StepLadderCurve = .standard
+
+    private var activeMilestones: [Milestone] {
+        curve == .highPower40W ? Self.highPowerMilestones : Self.standardMilestones
+    }
 
     private static let pad = UIStyle.panelContentX
     private static let trackHeight: CGFloat = 36
@@ -44,10 +56,16 @@ final class AutoOptionsView: PanelRowView {
 
     override var isFlipped: Bool { true }
 
-    func configure(currentTier: CoolingTier, dieTempC: Double?, isSafetyActive: Bool) {
-        if self.currentTier != currentTier || self.isSafetyActive != isSafetyActive {
+    func configure(currentTier: CoolingTier,
+                   dieTempC: Double?,
+                   isSafetyActive: Bool,
+                   curve: StepLadderCurve = .standard) {
+        if self.currentTier != currentTier
+            || self.isSafetyActive != isSafetyActive
+            || self.curve != curve {
             self.currentTier = currentTier
             self.isSafetyActive = isSafetyActive
+            self.curve = curve
             needsDisplay = true
         }
     }
@@ -65,7 +83,8 @@ final class AutoOptionsView: PanelRowView {
 
         let pad = Self.pad
         let contentWidth = bounds.width - pad * 2
-        let count = CGFloat(Self.milestones.count)
+        let milestones = activeMilestones
+        let count = CGFloat(milestones.count)
         let segmentWidth = floor(contentWidth / count)
 
         // 1. Unified Background Track
@@ -74,7 +93,7 @@ final class AutoOptionsView: PanelRowView {
         NSBezierPath(roundedRect: trackRect, xRadius: 7, yRadius: 7).fill()
 
         // 2. Draw Segments and Active Pill
-        for (index, item) in Self.milestones.enumerated() {
+        for (index, item) in milestones.enumerated() {
             let x = pad + CGFloat(index) * segmentWidth
             let segRect = NSRect(x: x, y: Self.trackY, width: segmentWidth, height: Self.trackHeight)
             let isActive = (!isSafetyActive && currentTier == item.tier)
@@ -110,7 +129,7 @@ final class AutoOptionsView: PanelRowView {
                 fanAttr.draw(at: NSPoint(x: fanX, y: Self.trackY + 19))
 
                 // Divider line after segment (except last)
-                if index < Self.milestones.count - 1 {
+                if index < milestones.count - 1 {
                     let divX = x + segmentWidth
                     let divRect = NSRect(x: divX, y: Self.trackY + 6, width: 1, height: Self.trackHeight - 12)
                     NSColor.separatorColor.withAlphaComponent(0.12).setFill()

@@ -111,16 +111,24 @@ extension AppDelegate {
         modeSwitch.setMode(cfg.appMode)
         modeSwitch.setEnabled(enabled)
 
-        autoOptions.configure(currentTier: autopilot.currentTier,
+        turboPresetPicker.setPreset(cfg.turboPreset)
+        turboPresetPicker.setEnabled(enabled)
+
+        let activeProfile = focusedCooler?.profile ?? ble.profile
+        let activeCurve = StepLadderCurve.forProfile(activeProfile)
+        let activeAutopilot = autopilotPolicy(for: activeCurve)
+        autoOptions.configure(currentTier: activeAutopilot.currentTier,
                               dieTempC: thermal.dieTemperatureC,
-                              isSafetyActive: isSafetyGovernorActive)
+                              isSafetyActive: isSafetyGovernorActive,
+                              curve: activeCurve)
         autoOptions.setEnabled(enabled)
 
         if !isSwitching {
             if isManual {
                 let liveMode = focusedCooler?.mode ?? ble.mode
                 let liveFan = focusedCooler?.fanPercent ?? ble.fanPercent
-                let stepIdx = (focusedCooler != nil)
+                let hotCapped = activeHotSideWarning(focusedCooler: focusedCooler) != nil
+                let stepIdx = (focusedCooler != nil || hotCapped)
                     ? cfg.manualStep
                     : CoolingSliderView.step(matching: liveMode, fanPercent: liveFan)
                 coolingSlider.setStep(stepIdx)
@@ -141,6 +149,9 @@ extension AppDelegate {
         multiCoolerToggle.setOn(ble.isMultiCoolerEnabled)
         multiCoolerToggle.setEnabled(!isInstallingUpdate)
 
+        menuBarBatteryToggle.setOn(showMenuBarBattery)
+        menuBarBatteryToggle.setEnabled(!isInstallingUpdate)
+
         devicePicker.setState(phase: ble.phase,
                               isScanning: ble.isScanning,
                               permission: ble.permission,
@@ -150,6 +161,8 @@ extension AppDelegate {
 
         effectPicker.setSelected(cfg.ledEffect)
         effectPicker.setEnabled(enabled)
+        let ledTargets: [CoolerBLEManager.ConnectedCoolerInfo] = focusedCooler.map { [$0] } ?? ble.connectedCoolers
+        effectPicker.setCoolerAutoAvailable(ledTargets.contains { $0.profile.brand == "REDMAGIC" })
         breathToggle.setStyle(cfg.breathStyle)
         breathToggle.setEnabled(enabled)
         colorPicker.setHue(cfg.ledHue)
@@ -166,6 +179,7 @@ extension AppDelegate {
         let showPicker = pickingDevice || addingDevice
         let showTargetBar = connected && ble.connectedCount >= 2
         let targetSupportsLowTec = focusedCooler?.supportsLowTec ?? ble.supportsLowTec
+        let targetSupportsNativeOverclock = focusedCooler?.supportsNativeOverclock ?? ble.supportsNativeOverclock
 
         rows.devicePicker.isHidden = !showPicker
         rows.devicesHeader.isHidden = !showPicker
@@ -175,6 +189,7 @@ extension AppDelegate {
         rows.coolingHeader.isHidden = !connected
         rows.modeSwitch.isHidden = !connected
         rows.autoOptions.isHidden = !connected || (cfg.appMode != .auto)
+        rows.turboPreset.isHidden = !connected || (cfg.appMode != .turbo) || !targetSupportsNativeOverclock
         rows.turboStatus.isHidden = !connected || (cfg.appMode != .turbo)
         rows.coolingSlider.isHidden = !connected || (cfg.appMode != .manual)
         rows.manualTimer.isHidden = !connected || (cfg.appMode != .manual)
@@ -187,6 +202,7 @@ extension AppDelegate {
         applyPanelSegments(to: [
             (modeSwitch, !rows.modeSwitch.isHidden),
             (autoOptions, !rows.autoOptions.isHidden),
+            (turboPresetPicker, !rows.turboPreset.isHidden),
             (turboStatus, !rows.turboStatus.isHidden),
             (coolingSlider, !rows.coolingSlider.isHidden),
             (manualTimerRow, !rows.manualTimer.isHidden),
@@ -199,6 +215,7 @@ extension AppDelegate {
         ])
 
         rows.turnOff.isHidden = !targetCoolerOn
+        rows.menuBarBatteryToggle.isHidden = (battery == nil)
         rows.addCooler.isHidden = !(ble.isMultiCoolerEnabled && connected && !showPicker)
         rows.changeDevice.isHidden = showPicker
     }
@@ -229,6 +246,7 @@ extension AppDelegate {
         applyPanelSegments(to: [
             (turnOffRow, targetCoolerOn),
             (multiCoolerToggle, true),
+            (menuBarBatteryToggle, battery != nil),
             (addCoolerRow, showAdd),
             (changeDeviceRow, !showPicker),
             (turnOffQuitRow, true),
@@ -240,19 +258,68 @@ extension AppDelegate {
     func refreshStatusItemButton() {
         guard let button = statusItem.button else { return }
         let temperature = SystemInfo.formatTemp(thermal.dieTemperatureC, degreeOnly: true)
+        let appearanceMatch = button.effectiveAppearance.bestMatch(from: [.darkAqua, .vibrantDark, .aqua, .vibrantLight])
+        let isDarkMenuBar = (appearanceMatch == .darkAqua || appearanceMatch == .vibrantDark)
+        let activeBattery = showMenuBarBattery ? battery : nil
+        let hasText = !temperature.isEmpty || activeBattery != nil
 
-        button.imagePosition = temperature.isEmpty ? .imageOnly : .imageLeading
-        button.title = temperature.isEmpty ? "" : " \(temperature)"
+        button.imagePosition = hasText ? .imageLeading : .imageOnly
+
+        let titleKey: String
+        if let activeBattery {
+            titleKey = "\(temperature)|\(activeBattery.percentage)|\(activeBattery.isCharging)|\(activeBattery.isPluggedIn)|\(isDarkMenuBar)"
+        } else {
+            titleKey = "\(temperature)|off|\(isDarkMenuBar)"
+        }
+
+        if titleKey != lastMenuBarTitleKey {
+            lastMenuBarTitleKey = titleKey
+            let menuFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+            let textAttrs: [NSAttributedString.Key: Any] = [.font: menuFont]
+
+            if let activeBattery {
+                let cacheKey = MenuBarBatteryGlyph.CacheKey(
+                    percentage: activeBattery.percentage,
+                    isCharging: activeBattery.isCharging,
+                    isPluggedIn: activeBattery.isPluggedIn,
+                    isDarkMenuBar: isDarkMenuBar
+                )
+                if cacheKey != menuBarBatteryCacheKey || menuBarBatteryImage == nil {
+                    menuBarBatteryCacheKey = cacheKey
+                    menuBarBatteryImage = MenuBarBatteryGlyph.image(for: activeBattery, isDarkMenuBar: isDarkMenuBar)
+                }
+
+                let attr = NSMutableAttributedString()
+                if !temperature.isEmpty {
+                    attr.append(NSAttributedString(string: " \(temperature)  ", attributes: textAttrs))
+                } else {
+                    attr.append(NSAttributedString(string: " ", attributes: textAttrs))
+                }
+                if let batteryImg = menuBarBatteryImage {
+                    let attachment = NSTextAttachment()
+                    attachment.image = batteryImg
+                    let yOffset = ((menuFont.capHeight - MenuBarBatteryGlyph.size.height) / 2.0 * 2.0).rounded() / 2.0
+                    attachment.bounds = NSRect(origin: NSPoint(x: 0, y: yOffset), size: MenuBarBatteryGlyph.size)
+                    attr.append(NSAttributedString(attachment: attachment))
+                }
+                attr.append(NSAttributedString(
+                    string: " \(BatteryMonitor.formatMenuBarPercentage(activeBattery))",
+                    attributes: textAttrs
+                ))
+                button.attributedTitle = attr
+            } else {
+                button.attributedTitle = NSAttributedString(
+                    string: temperature.isEmpty ? "" : " \(temperature)",
+                    attributes: textAttrs
+                )
+            }
+        }
 
         // Drawn in its final colour rather than tinted: macOS manages the
         // tint of *template* images in the menu bar itself and ignores
         // contentTintColor there, so a template mark can't be forced white.
-        //
-        // Always plain white. It used to be heat-graded while the cooler ran
-        // and dimmed while it didn't, which put three states into a 16pt mark
-        // sitting among two dozen monochrome system icons — read as a glitch
-        // far more often than as a reading. The menu says all of it in words.
-        let markColor = NSColor.white
+        // Adapts to dark vs light menu bar appearance so the mark stays crisp on both.
+        let markColor: NSColor = isDarkMenuBar ? .white : .black
 
         if markColor != menuBarIconColor {
             menuBarIconColor = markColor
@@ -269,6 +336,9 @@ extension AppDelegate {
             status = "Cooler: Desconectado"
         }
         var toolTipParts = ["Smart Cooler Control", status, "SoC: \(SystemInfo.formatTemp(thermal.dieTemperatureC))"]
+        if let battery {
+            toolTipParts.append("Bateria: \(BatteryMonitor.formatStatusDetail(battery))")
+        }
         if ble.isConnected, let coolerStats = CoolerPanelView.formatTelemetry(telemetry) {
             toolTipParts.append("Cooler: \(coolerStats)")
         }
@@ -304,6 +374,7 @@ extension AppDelegate {
             gpuTempC: thermal.gpuTempC,
             socTempC: thermal.socTempC,
             batteryTempC: thermal.batteryTempC,
+            battery: battery,
             storageTempC: thermal.storageTempC,
             history: thermalHistory.snapshot(),
             cpuMHz: (freq?.cpuMHz ?? 0) > 0 ? freq?.cpuMHz : nil,
@@ -312,35 +383,50 @@ extension AppDelegate {
             maxGpuMHz: (freq?.maxGpuMHz ?? 0) > 0 ? freq?.maxGpuMHz : nil,
             ane: freq?.ane))
 
+        let cfg = displayedControlConfig()
+        let focusedCooler: CoolerBLEManager.ConnectedCoolerInfo? = {
+            if case .single(let id) = selectedTarget { return ble.coolerInfo(id: id) }
+            return nil
+        }()
+        let targetSupportsNativeOverclock = focusedCooler?.supportsNativeOverclock ?? ble.supportsNativeOverclock
+        let activeNativeOverclock = (cfg.appMode == .turbo)
+            && targetSupportsNativeOverclock
+            && (cfg.turboPreset == .nativeOverclock)
+
+        let activeProfile = focusedCooler?.profile ?? ble.profile
+        let activeAutopilot = autopilotPolicy(for: activeProfile)
         let statusDetail: String?
         if connected {
             if isSafetyGovernorActive {
                 statusDetail = "🛡️ Safety Intercepted (< 36°C)"
-            } else if appMode == .turbo {
-                statusDetail = "Turbo Max Boost (100%)"
-            } else if appMode == .manual {
-                statusDetail = ble.mode.isOn ? "Manual Cooling (\(ble.fanPercent)%)" : "Standby"
+            } else if cfg.appMode == .turbo {
+                statusDetail = activeNativeOverclock ? "Overclock Nativo BR64" : "Turbo Max Boost (100%)"
+            } else if cfg.appMode == .manual {
+                let liveOn = focusedCooler?.mode.isOn ?? ble.mode.isOn
+                let liveFan = focusedCooler?.fanPercent ?? ble.fanPercent
+                statusDetail = liveOn ? "Manual Cooling (\(liveFan)%)" : "Standby"
             } else {
-                if autopilot.currentTier == .standby {
-                    statusDetail = "Auto Standby (Idle < \(Int(round(autopilot.wakeThresholdC)))°C)"
+                if activeAutopilot.currentTier == .standby {
+                    statusDetail = "Auto Standby (Idle < \(Int(round(activeAutopilot.wakeThresholdC)))°C)"
                 } else {
-                    statusDetail = "Auto \(autopilot.currentTier.label)"
+                    statusDetail = "Auto \(activeAutopilot.currentTier.label)"
                 }
             }
         } else {
             statusDetail = nil
         }
 
-        let focusedCooler: CoolerBLEManager.ConnectedCoolerInfo? = {
-            if case .single(let id) = selectedTarget { return ble.coolerInfo(id: id) }
-            return nil
-        }()
         let liveTelemetry = focusedCooler?.telemetry ?? ble.primaryTelemetry ?? telemetry
         let ratedW = focusedCooler?.profile.ratedWatts ?? ble.profile?.ratedWatts
-        turboStatus.configure(ratedWatts: ratedW, telemetry: liveTelemetry)
+        turboStatus.configure(ratedWatts: ratedW,
+                              telemetry: liveTelemetry,
+                              nativeOverclock: activeNativeOverclock)
 
         let coolerModes: [UUID: AppMode] = Dictionary(uniqueKeysWithValues: ble.connectedCoolers.map {
             ($0.id, configForCooler(id: $0.id).appMode)
+        })
+        let coolerTurboPresets: [UUID: TurboPreset] = Dictionary(uniqueKeysWithValues: ble.connectedCoolers.map {
+            ($0.id, configForCooler(id: $0.id).turboPreset)
         })
 
         coolerPanel.update(CoolerPanelView.ViewModel(
@@ -349,13 +435,17 @@ extension AppDelegate {
             deviceModelName: ble.profile?.modelName,
             connectedCoolers: ble.connectedCoolers,
             coolerAppModes: coolerModes,
+            coolerTurboPresets: coolerTurboPresets,
             selectedTarget: selectedTarget,
             telemetry: liveTelemetry,
             mode: ble.mode,
             fanPercent: ble.fanPercent,
             statusDetail: statusDetail,
             deviceLooksPoweredOff: switchMonitor.looksPoweredOff,
-            note: coolerNote(connected: connected),
+            note: coolerNote(connected: connected,
+                             cfg: cfg,
+                             focusedCooler: focusedCooler,
+                             activeNativeOverclock: activeNativeOverclock),
             actionsEnabled: !isInstallingUpdate))
     }
 
@@ -368,7 +458,35 @@ extension AppDelegate {
     /// the device's own switch was off, because two stacked warnings bury the
     /// one that explains what the user is actually seeing. As a single choice
     /// that can't happen: the most urgent fact wins, and the rest wait.
-    private func coolerNote(connected: Bool) -> CoolerPanelView.Note? {
+    private func activeHotSideWarning(
+        focusedCooler: CoolerBLEManager.ConnectedCoolerInfo?
+    ) -> (hotC: Int, capLabel: String)? {
+        let candidates: [CoolerBLEManager.ConnectedCoolerInfo]
+        if let focusedCooler {
+            candidates = [focusedCooler]
+        } else {
+            candidates = ble.connectedCoolers
+        }
+        var hottest: (hotC: Int, capLabel: String)?
+        for cooler in candidates {
+            guard let protector = hotSideProtectors[cooler.id], protector.isThrottled else { continue }
+            let desired = desiredUnconstrainedCommand(for: cooler.id)
+            guard protector.isEffectivelyCapping(mode: desired.mode,
+                                                 fanPercent: desired.fanPercent,
+                                                 preferNativeOverclock: desired.preferNativeOverclock) else { continue }
+            let hotC = cooler.telemetry?.hotC ?? protector.latestHotC ?? Config.Safety.hotSideThrottleTriggerC
+            let label = protector.cap.displayLabel(for: cooler.profile)
+            if hottest == nil || hotC > hottest!.hotC {
+                hottest = (hotC: hotC, capLabel: label)
+            }
+        }
+        return hottest
+    }
+
+    private func coolerNote(connected: Bool,
+                            cfg: CoolerControlConfig,
+                            focusedCooler: CoolerBLEManager.ConnectedCoolerInfo?,
+                            activeNativeOverclock: Bool) -> CoolerPanelView.Note? {
         guard connected else { return nil }
         if isSwitching { return .switching }
         if isSafetyGovernorActive {
@@ -376,13 +494,16 @@ extension AppDelegate {
                                       rearmC: Config.Safety.condensationRearmC)
         }
         if switchMonitor.looksPoweredOff { return .powerSwitchOff }
+        if let hotWarning = activeHotSideWarning(focusedCooler: focusedCooler) {
+            return .hotSideThrottled(hotC: hotWarning.hotC, capLabel: hotWarning.capLabel)
+        }
         if ble.anyInsufficientPower {
             return .insufficientPower
         }
-        if appMode == .turbo {
-            return .turboMax
+        if cfg.appMode == .turbo {
+            return activeNativeOverclock ? .turboNativeOverclock : .turboMax
         }
-        if appMode == .manual {
+        if cfg.appMode == .manual {
             guard ble.mode.isOn else {
                 // Off, and the user didn't do it — say who did.
                 return manualTimedOut ? .manualTimedOut : nil

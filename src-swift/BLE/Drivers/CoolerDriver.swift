@@ -8,6 +8,8 @@ enum DriverUpdate: Equatable {
     case fan(UInt8)
     case mountAttached(Bool)
     case telemetry(CoolerTelemetry)
+    /// A mode readback that also carries fresh telemetry (e.g. REDMAGIC 5 Pro TEC state from 0x1011).
+    case modeWithTelemetry(CoolingMode, CoolerTelemetry)
     case lowTec(Bool)
 }
 
@@ -55,6 +57,16 @@ protocol CoolerDriver: AnyObject {
     /// Enables or disables hardware Low-TEC protection (when supported).
     func setLowTec(enabled: Bool, peripheral: CBPeripheral)
 
+    /// Whether this cooler exposes a distinct factory firmware Overclock preset
+    /// separate from manual peak gear (e.g. Black Shark 6 Max `0x01 0x00` vs `0x04 0x05`).
+    var supportsNativeOverclock: Bool { get }
+
+    /// Whether `.max / 100%` (Turbo) currently prefers the device's native firmware Overclock preset.
+    var preferNativeOverclock: Bool { get }
+
+    /// Configures whether `.max / 100%` (Turbo) sends the native firmware Overclock preset.
+    func setPreferNativeOverclock(_ enabled: Bool)
+
     /// Whether this driver is currently streaming continuous software LED animation frames.
     /// Used by `CoolerBLEManager` to suppress routine per-frame write/readback log spam.
     var isAnimatingLight: Bool { get }
@@ -68,7 +80,10 @@ protocol CoolerDriver: AnyObject {
 
 extension CoolerDriver {
     var supportsLowTec: Bool { false }
+    var supportsNativeOverclock: Bool { false }
+    var preferNativeOverclock: Bool { false }
     var isAnimatingLight: Bool { false }
     func setLowTec(enabled: Bool, peripheral: CBPeripheral) {}
+    func setPreferNativeOverclock(_ enabled: Bool) {}
     func didFinishWrite(characteristic: CBCharacteristic, error: Error?) {}
 }

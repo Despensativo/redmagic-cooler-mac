@@ -19,7 +19,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // ── Collaborators ────────────────────────────────────────────────────────
 
     var ble: CoolerBLEManager!
+    /// Standard (< 40W) Step-Ladder engine (`40°/46°/52°/58°C`).
     var autopilot: AutopilotPolicy!
+    /// High-power (40W+) Step-Ladder engine (`40°/50°/60°/>70°C`).
+    var highPowerAutopilot: AutopilotPolicy!
     var led: LedController!
     var updates: UpdateChecker!
     var installer: UpdateInstaller!
@@ -39,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var devicePicker: DevicePickerView!
     var modeSwitch: ModeSwitchView!
     var autoOptions: AutoOptionsView!
+    var turboPresetPicker: TurboPresetPickerView!
     var turboStatus: TurboStatusView!
     var coolingSlider: CoolingSliderView!
     var manualTimerRow: ManualTimerView!
@@ -48,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var colorPicker: HueSpectrumPickerView!
     var turnOffRow: MenuActionRow!
     var multiCoolerToggle: MultiCoolerToggleView!
+    var menuBarBatteryToggle: MenuBarBatteryToggleView!
     var addCoolerRow: MenuActionRow!
     var changeDeviceRow: MenuActionRow!
     var turnOffQuitRow: MenuActionRow!
@@ -61,10 +66,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Which control loop the user has selected globally (and in `.all` target).
     var appMode: AppMode = .auto
+    /// Preferred Turbo sub-mode on coolers supporting native Overclock (Black Shark 6 Max).
+    var turboPreset: TurboPreset = .maxPower
     /// Which cooler(s) the menu controls currently edit (`Todos` vs individual cooler).
     var selectedTarget: ControlTarget = .all
     /// Independent per-cooler control configs keyed by peripheral UUID string.
     var coolerConfigs: [String: CoolerControlConfig] = [:]
+    /// Per-cooler hot-side overheat protectors (prevents 60°C hardware OTP cutoffs).
+    var hotSideProtectors: [UUID: HotSideProtector] = [:]
     /// Per-cooler manual auto-off timers in Multi-Cooler mode.
     var coolerManualTimers: [UUID: ManualTimer] = [:]
     /// Coolers whose manual timer has expired until the user acts again.
@@ -83,6 +92,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Latest thermal sample, refreshed each tick.
     var thermal = ThermalMonitor.Reading(thermalState: .nominal, dieTemperatureC: nil)
+    /// Latest MacBook battery reading (nil on desktop Macs without an internal battery).
+    var battery: BatteryReading?
+    /// Whether to display the battery glyph and percentage beside temperature in the menu bar.
+    var showMenuBarBattery: Bool = true
     /// Rolling 10-minute thermal statistics across CPU, GPU, Battery, and SSD.
     let thermalHistory = ThermalHistory()
 
@@ -131,12 +144,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Colour the menu-bar mark was last drawn in. The image is redrawn only
     /// when this changes, so the 1 Hz refresh doesn't churn the menu bar.
     var menuBarIconColor: NSColor?
+    /// Cached battery glyph and last rendered menu-bar title key to avoid 1 Hz churn.
+    var menuBarBatteryCacheKey: MenuBarBatteryGlyph.CacheKey?
+    var menuBarBatteryImage: NSImage?
+    var lastMenuBarTitleKey: String?
 
     private var tickTimer: Timer?
     private var tickCount = 0
 
     /// Guards against `applicationShouldTerminate` running its teardown twice.
     private var isTerminating = false
+    /// Set while the Mac sleeps / shuts down or the app quits: the tick stops driving the coolers.
+    var isPoweringDown = false
     // ── Launch ───────────────────────────────────────────────────────────────
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -162,6 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ble.delegate = self
         led = LedController(ble: ble)
         sampleThermal()
+        sampleBattery()
         evaluateSafetyGovernor(reapplyOnClear: false)
 
         // Built before the menu, which wires a banner straight to them. A
@@ -203,7 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        EventLogger.record("app start — mode=\(appMode.rawValue) ladder=40/46/52/58°C safety=<36°C")
+        EventLogger.record("app start — mode=\(appMode.rawValue) ladder=40/46/52/58°C (40W+: 40/50/60/>70°C) safety=<36°C")
         refresh()
 
         // The friendly Mac name needs system_profiler, which is far too slow to
@@ -227,6 +247,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func loadSettings() {
         let defaults = UserDefaults.standard
         appMode = AppMode(persisted: defaults.string(forKey: Config.Key.appMode))
+        turboPreset = TurboPreset(persisted: defaults.string(forKey: Config.Key.turboPreset))
+        showMenuBarBattery = (defaults.object(forKey: Config.Key.showMenuBarBattery) as? Bool) ?? true
         coolerConfigs = CoolerConfigStore.loadAll(defaults: defaults)
         manualTimer = ManualTimer(timeout: ManualTimer.Timeout(
             persisted: defaults.object(forKey: Config.Key.manualTimeout) as? Int))
@@ -258,14 +280,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             minFan = Config.Autopilot.smartMaxMinFanDefault
         }
 
-        autopilot = AutopilotPolicy(engageC: engageC, shutoffC: shutoffC, minFanPercent: minFan)
+        autopilot = AutopilotPolicy(curve: .standard, engageC: engageC, shutoffC: shutoffC, minFanPercent: minFan)
+        highPowerAutopilot = AutopilotPolicy(curve: .highPower40W, engageC: engageC, shutoffC: shutoffC, minFanPercent: minFan)
         if let savedProfile = defaults.string(forKey: "AutoProfile") {
+            let resolved: AutoProfile?
             if let p = AutoProfile(rawValue: savedProfile) {
-                autopilot.setProfile(p)
+                resolved = p
             } else if savedProfile == "Max Inteligente" || savedProfile == "maxIntel" {
-                autopilot.setProfile(.smartMax)
+                resolved = .smartMax
             } else if savedProfile == "Equilibrado" {
-                autopilot.setProfile(.balanced)
+                resolved = .balanced
+            } else {
+                resolved = nil
+            }
+            if let resolved {
+                autopilot.setProfile(resolved)
+                highPowerAutopilot.setProfile(resolved)
             }
         }
         defaults.set(autopilot.engageC, forKey: Config.Key.engageC)
@@ -289,6 +319,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         frequencyMonitor?.sample()
     }
 
+    /// Reads the host MacBook's battery charge, charging state, and live wattage.
+    func sampleBattery() {
+        battery = BatteryMonitor.read()
+    }
+
     /// The master loop, once a second: sample temperature, run the autopilot,
     /// re-assert device state, refresh the UI, and refresh developer probe data.
     private func tick() {
@@ -296,9 +331,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         handlePendingProbeCommand()
         sampleThermal()
+        if tickCount.isMultiple(of: Config.Timing.batteryEveryTicks) {
+            sampleBattery()
+        }
         updateSwitchMonitor()
+        // Mac going to sleep / shutting down / app quitting: keep every cooler fully dark and
+        // idle — no autopilot, LED repaint or heartbeat may wake it back up meanwhile.
+        if isPoweringDown {
+            refresh()
+            return
+        }
         expireManualTimerIfDue()
         evaluateSafetyGovernor()
+        evaluateHotSideProtectors()
 
         if !isSafetyGovernorActive {
             if anyConnectedCoolerInAuto(), tickCount.isMultiple(of: Config.Timing.autopilotEveryTicks) {
@@ -367,6 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ?? CoolingSliderView.defaultStep
         return CoolerControlConfig(
             appMode: appMode,
+            turboPreset: turboPreset,
             manualStep: savedStep,
             manualTimeout: manualTimer.timeout,
             ledEffect: led.effect,
@@ -441,7 +487,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastWrittenAutoLedColor[id] = nil
             lastWrittenAutoLedTime[id] = nil
             ble.setLightForCooler(id: id, effect: LedEffect.DeviceEffect.off.rawValue, color: .black)
-        case .colorful:
+        case .colorful, .coolerAuto:
+            // `.coolerAuto` = REDMAGIC native "Automático" (0x01): the cooler colours itself from
+            // its own 0x1014 temperature. Other brands have no native auto, so they get Rainbow.
             lastWrittenAutoLedColor[id] = nil
             lastWrittenAutoLedTime[id] = nil
             ble.setLightForCooler(id: id, effect: LedEffect.DeviceEffect.rainbow.rawValue, color: .black)
@@ -499,6 +547,121 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func autopilotPolicy(for curve: StepLadderCurve) -> AutopilotPolicy {
+        curve == .highPower40W ? highPowerAutopilot : autopilot
+    }
+
+    func autopilotPolicy(for profile: DeviceProfile?) -> AutopilotPolicy {
+        autopilotPolicy(for: StepLadderCurve.forProfile(profile))
+    }
+
+    func resetAllAutopilotsStandby(isStandby: Bool = true) {
+        autopilot.resetStandby(isStandby: isStandby)
+        highPowerAutopilot.resetStandby(isStandby: isStandby)
+    }
+
+    func hotSideProtector(for id: UUID) -> HotSideProtector {
+        if let existing = hotSideProtectors[id] {
+            return existing
+        }
+        let created = HotSideProtector()
+        hotSideProtectors[id] = created
+        return created
+    }
+
+    func desiredUnconstrainedCommand(for id: UUID) -> (mode: CoolingMode, fanPercent: UInt8, preferNativeOverclock: Bool) {
+        guard ble != nil, let info = ble.coolerInfo(id: id), info.isConnected, !isSafetyGovernorActive else {
+            return (.off, 0, false)
+        }
+        let cfg = configForCooler(id: id)
+        switch cfg.appMode {
+        case .auto:
+            let tier = autopilotPolicy(for: info.profile).currentTier
+            return (tier.mode, tier.fanPercent, false)
+        case .manual:
+            let step = CoolingSliderView.steps[cfg.manualStep.clamped(to: CoolingSliderView.indexRange)]
+            if step.mode.isOn && !coolerManualTimedOut.contains(id) {
+                return (step.mode, step.fanPercent, false)
+            }
+            return (.off, 0, false)
+        case .turbo:
+            return (.max, 100, cfg.turboPreset == .nativeOverclock)
+        }
+    }
+
+    /// Applies a cooling command to a cooler after enforcing its active hot-side overheat cap.
+    @discardableResult
+    func applyClampedCooling(to id: UUID,
+                             mode: CoolingMode,
+                             fanPercent: UInt8,
+                             preferNativeOverclock: Bool,
+                             force: Bool = false) -> Bool {
+        guard ble != nil, let info = ble.coolerInfo(id: id), info.isConnected else { return false }
+        if isSafetyGovernorActive || !mode.isOn {
+            ble.setPreferNativeOverclock(false, forCoolerId: id)
+            if force || info.mode != .off || info.fanPercent != 0 {
+                ble.applyToCooler(id: id, mode: .off, fanPercent: 0)
+                return true
+            }
+            return false
+        }
+        let clamped = hotSideProtector(for: id).clamp(mode: mode,
+                                                      fanPercent: fanPercent,
+                                                      preferNativeOverclock: preferNativeOverclock)
+        ble.setPreferNativeOverclock(clamped.preferNativeOverclock, forCoolerId: id)
+        if force || info.mode != clamped.mode || info.fanPercent != clamped.fanPercent {
+            ble.applyToCooler(id: id, mode: clamped.mode, fanPercent: clamped.fanPercent)
+            return true
+        }
+        return false
+    }
+
+    /// Evaluates hot-side heatsink temperature (`hotC`) across all connected coolers.
+    /// Steps power down (`40W → 25W → 18W → 8W`) starting at `hotC >= 56°C` to prevent
+    /// hardware OTP shutdowns at 60°C, and steps back up after `<= 51°C` for 20s.
+    func evaluateHotSideProtectors(now: TimeInterval = Date().timeIntervalSince1970) {
+        guard ble != nil else { return }
+        let activeIDs = Set(ble.connectedCoolers.map(\.id))
+        for staleID in hotSideProtectors.keys where !activeIDs.contains(staleID) {
+            hotSideProtectors.removeValue(forKey: staleID)
+        }
+        guard ble.isConnected, !isSafetyGovernorActive else { return }
+
+        var anyChanged = false
+        for cooler in ble.connectedCoolers {
+            guard let hotC = cooler.telemetry?.hotC, hotC > 0 else { continue }
+            let desired = desiredUnconstrainedCommand(for: cooler.id)
+            let protector = hotSideProtector(for: cooler.id)
+            let previousCap = protector.cap
+            let capChanged = protector.evaluate(hotC: hotC,
+                                                requestedMode: desired.mode,
+                                                requestedFanPercent: desired.fanPercent,
+                                                preferNativeOverclock: desired.preferNativeOverclock,
+                                                now: now)
+            if capChanged {
+                let tag = CoolerConfigStore.shortModelName(for: cooler.profile)
+                let capLabel = protector.cap.displayLabel(for: cooler.profile)
+                if protector.cap < previousCap {
+                    EventLogger.record("🔥 Hot-Side Protection [\(tag)]: hot=\(hotC)°C >= \(Config.Safety.hotSideThrottleTriggerC)°C → reduzindo teto para \(capLabel) (evita corte 60°C)")
+                } else if protector.cap == .unlimited {
+                    EventLogger.record("✅ Hot-Side Protection [\(tag)]: hot=\(hotC)°C <= \(Config.Safety.hotSideThrottleRecoverC)°C → proteção liberada (100%)")
+                } else {
+                    EventLogger.record("↗️ Hot-Side Protection [\(tag)]: hot=\(hotC)°C <= \(Config.Safety.hotSideThrottleRecoverC)°C → elevando teto para \(capLabel)")
+                }
+                if applyClampedCooling(to: cooler.id,
+                                       mode: desired.mode,
+                                       fanPercent: desired.fanPercent,
+                                       preferNativeOverclock: desired.preferNativeOverclock,
+                                       force: true) {
+                    anyChanged = true
+                }
+            }
+        }
+        if anyChanged {
+            scheduleLedReassertion()
+        }
+    }
+
     func applyHardwareForCooler(id: UUID, force: Bool = false) {
         guard ble != nil, let info = ble.coolerInfo(id: id), info.isConnected else { return }
         if isSafetyGovernorActive {
@@ -508,13 +671,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let cfg = configForCooler(id: id)
         switch cfg.appMode {
         case .auto:
-            let decision = autopilot.evaluate(thermalState: thermal.thermalState,
-                                              dieC: thermal.dieTemperatureC,
-                                              now: Date().timeIntervalSince1970)
+            let policy = autopilotPolicy(for: info.profile)
+            let decision = policy.evaluate(thermalState: thermal.thermalState,
+                                           dieC: thermal.dieTemperatureC,
+                                           now: Date().timeIntervalSince1970)
             let tier = decision.tier
-            if force || info.mode != tier.mode || info.fanPercent != tier.fanPercent {
-                ble.applyToCooler(id: id, mode: tier.mode, fanPercent: tier.fanPercent)
-            }
+            applyClampedCooling(to: id,
+                                mode: tier.mode,
+                                fanPercent: tier.fanPercent,
+                                preferNativeOverclock: false,
+                                force: force)
         case .manual:
             let step = CoolingSliderView.steps[cfg.manualStep.clamped(to: CoolingSliderView.indexRange)]
             if step.mode.isOn && !coolerManualTimedOut.contains(id) {
@@ -523,12 +689,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         timer.start()
                     }
                 }
-                ble.applyToCooler(id: id, mode: step.mode, fanPercent: step.fanPercent)
+                applyClampedCooling(to: id,
+                                    mode: step.mode,
+                                    fanPercent: step.fanPercent,
+                                    preferNativeOverclock: false,
+                                    force: force)
             } else {
-                ble.applyToCooler(id: id, mode: .off, fanPercent: 0)
+                applyClampedCooling(to: id, mode: .off, fanPercent: 0, preferNativeOverclock: false, force: force)
             }
         case .turbo:
-            ble.applyToCooler(id: id, mode: .max, fanPercent: 100)
+            applyClampedCooling(to: id,
+                                mode: .max,
+                                fanPercent: 100,
+                                preferNativeOverclock: cfg.turboPreset == .nativeOverclock,
+                                force: force)
         }
     }
 
@@ -536,7 +710,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func reapplyActiveMode() {
         guard !isSafetyGovernorActive else { return }
         if anyConnectedCoolerInAuto() {
-            autopilot.resetStandby(isStandby: true)
+            resetAllAutopilotsStandby(isStandby: true)
         }
         syncHardwareToActiveMode(force: true)
     }
@@ -549,7 +723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let wasSafetyActive = isSafetyGovernorActive
         evaluateSafetyGovernor(reapplyOnClear: false)
         if wasSafetyActive && !isSafetyGovernorActive && anyConnectedCoolerInAuto() {
-            autopilot.resetStandby(isStandby: true)
+            resetAllAutopilotsStandby(isStandby: true)
         }
 
         if isSafetyGovernorActive {
@@ -574,25 +748,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Evaluates the autopilot once and applies its decision to every connected cooler in `.auto`.
+    /// Evaluates each active Step-Ladder curve (`< 40W` standard and `40W+` quiet curve)
+    /// once per tick and applies its decision to every connected cooler in `.auto` on that curve.
     func runAutopilot(force: Bool = false) {
         guard ble != nil, ble.isConnected, !isSafetyGovernorActive else { return }
         let autoCoolers = ble.connectedCoolers.filter { configForCooler(id: $0.id).appMode == .auto }
         guard !autoCoolers.isEmpty else { return }
 
-        let decision = autopilot.evaluate(thermalState: thermal.thermalState,
-                                          dieC: thermal.dieTemperatureC,
-                                          now: Date().timeIntervalSince1970)
-        let tier = decision.tier
+        let now = Date().timeIntervalSince1970
+        var decisionsByCurve: [StepLadderCurve: AutopilotPolicy.Decision] = [:]
         var anyChanged = false
+
         for cooler in autoCoolers {
-            if force || tier.mode != cooler.mode || tier.fanPercent != cooler.fanPercent {
-                ble.applyToCooler(id: cooler.id, mode: tier.mode, fanPercent: tier.fanPercent)
+            let curve = StepLadderCurve.forProfile(cooler.profile)
+            let decision: AutopilotPolicy.Decision
+            if let cached = decisionsByCurve[curve] {
+                decision = cached
+            } else {
+                let evaluated = autopilotPolicy(for: curve).evaluate(
+                    thermalState: thermal.thermalState,
+                    dieC: thermal.dieTemperatureC,
+                    now: now
+                )
+                decisionsByCurve[curve] = evaluated
+                decision = evaluated
+            }
+            let tier = decision.tier
+            if applyClampedCooling(to: cooler.id,
+                                   mode: tier.mode,
+                                   fanPercent: tier.fanPercent,
+                                   preferNativeOverclock: false,
+                                   force: force) {
                 anyChanged = true
+                let curveTag = (curve == .highPower40W) ? " [40W+]" : ""
+                let modelTag = CoolerConfigStore.shortModelName(for: cooler.profile)
+                let clamped = hotSideProtector(for: cooler.id).clamp(mode: tier.mode,
+                                                                     fanPercent: tier.fanPercent,
+                                                                     preferNativeOverclock: false)
+                let hotNote = clamped.wasCapped
+                    ? " [hot-cap \(hotSideProtector(for: cooler.id).cap.displayLabel(for: cooler.profile))]"
+                    : ""
+                EventLogger.record("\(decision.reason)\(curveTag)  → \(modelTag) \(tier.label), fan \(clamped.fanPercent)%\(hotNote)")
             }
         }
         guard anyChanged else { return }
-        EventLogger.record("\(decision.reason)  → cooler \(tier.label), fan \(tier.fanPercent)%")
         scheduleLedReassertion()
     }
 
@@ -649,26 +848,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // ── Sleep / Wake Lifecycle ───────────────────────────────────────────────
 
+    /// Puts every connected cooler in its most "off" state reachable over BLE:
+    /// TEC off (REDMAGIC `0x1011 = 03` + fan 0; Black Shark desk mode `05 07 00 00 01`)
+    /// and LEDs off (REDMAGIC `06 00 00 00`; Black Shark lighting mode `05 01 00 00 03`).
+    ///
+    /// Black Shark 6 Max / 5 Pro have no BLE fan-off command (BlackSharkLib: "fan is not
+    /// separately settable"), so their fan keeps idling (~3200 RPM, 2 W) until the cooler's
+    /// own power button is held or it is unplugged. The LED write is spaced 80 ms behind the
+    /// cooling write so both land on BR64 before macOS tears the process down.
+    func powerDownAllCoolers(reason: String) {
+        isPoweringDown = true
+        pendingLedWorkItem?.cancel()
+        pendingLedWorkItem = nil
+        pendingLedFollowUpWorkItem?.cancel()
+        pendingLedFollowUpWorkItem = nil
+        guard ble != nil, ble.isConnected else { return }
+        EventLogger.record("power-down (\(reason)) — TEC off + LEDs off on all coolers")
+        ble.apply(mode: .off, fanPercent: 0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Config.BLE.powerDownLedDelay) { [weak self] in
+            guard let self, self.ble.isConnected else { return }
+            self.ble.setLight(effect: LedEffect.DeviceEffect.off.rawValue, color: .black)
+        }
+    }
+
     @objc private func macWillSleep() {
         EventLogger.record("system will sleep — turning cooler off")
-        if ble != nil && ble.isConnected {
-            ble.apply(mode: .off, fanPercent: 0)
-        }
+        powerDownAllCoolers(reason: "sleep")
     }
 
     @objc private func macDidWake() {
         EventLogger.record("system did wake — restoring active cooling mode (\(appMode.rawValue))")
+        isPoweringDown = false
         ThermalMonitor.invalidateCache()
         sampleThermal()
+        sampleBattery()
         syncHardwareToActiveMode(force: true)
+        scheduleLedReassertion()
         refresh()
     }
 
     @objc private func macWillPowerOff(_ notification: Notification) {
         EventLogger.record("system shutting down / power off — turning cooler off")
-        if ble != nil && ble.isConnected {
-            ble.apply(mode: .off, fanPercent: 0)
-        }
+        powerDownAllCoolers(reason: "shutdown")
     }
 
     // ── Termination ──────────────────────────────────────────────────────────
@@ -691,11 +912,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         EventLogger.record("app stopping — turning cooler off and disconnecting")
 
         // Leave the hardware in a safe state: manual mode must not keep the
-        // cooler running after the app that controls it is gone. Via apply, so
-        // the fan write is spaced clear of the mode write and actually lands.
-        if ble.isConnected {
-            ble.apply(mode: .off, fanPercent: 0)
-        }
+        // cooler running after the app that controls it is gone. TEC off and
+        // LEDs off, spaced so every write lands before the link is dropped.
+        powerDownAllCoolers(reason: "app quit")
 
         var replied = false
         let finish = {

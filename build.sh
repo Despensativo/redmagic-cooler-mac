@@ -16,8 +16,8 @@ cd "$(dirname "$0")"
 
 APP="Smart Cooler Control.app"
 BUNDLE_ID="com.smartcooler.mac"
-VERSION="3.1"
-BUILD="40"
+VERSION="3.2"
+BUILD="51"
 
 RUN_AFTER_BUILD=false
 WITH_PROBES=false

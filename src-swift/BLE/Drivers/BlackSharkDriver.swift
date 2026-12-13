@@ -62,9 +62,18 @@ final class BlackSharkDriver: CoolerDriver {
     private(set) var reportedWorkMode: BR64WorkMode?
     private(set) var reportedWorkGear: UInt8?
     private(set) var reportedLowTecEnabled: Bool?
+    /// Hardware-confirmed desk/table mode from `85 07 08 00 <00|01>` (`01` = TEC paused, fan only).
+    private(set) var reportedTableMode: Bool?
+    private(set) var preferNativeOverclock: Bool = false
 
     var supportsLowTec: Bool { is6Max }
+    var supportsNativeOverclock: Bool { is6Max }
     var isAnimatingLight: Bool { smoothLightTimer != nil }
+
+    func setPreferNativeOverclock(_ enabled: Bool) {
+        guard is6Max else { return }
+        preferNativeOverclock = enabled
+    }
 
     private var is5Pro: Bool {
         profile.id.contains("5pro") || profile.modelName.contains("5 Pro")
@@ -235,7 +244,24 @@ final class BlackSharkDriver: CoolerDriver {
                 return [br64TableModeCommand(enabled: true)]
             }
             if is6Max {
-                // Hardware-verified on BR64 FW 1.1.9: Custom Gear 5 (`0x04 0x05`) delivers
+                // In Turbo mode, the user can opt into BR64's factory firmware Overclock preset
+                // (`0x01 0x00`, ~25W MCU-regulated curve) instead of Custom Gear 5 (`0x04 0x05`, 40W).
+                // Requires negotiated USB-PD >= 30W (`vinTier >= 12`); falls back to capped Custom Gear
+                // on weak chargers and auto-promotes once PD negotiates >= 12V.
+                if preferNativeOverclock && mode == .max && targetSpeed == 100 {
+                    if br64AllowsOverclock(forInputVoltsTier: latestInputVoltsTier) {
+                        return [
+                            br64TableModeCommand(enabled: false),
+                            br64WorkModeCommand(.overclock, gear: 0x00)
+                        ]
+                    }
+                    let cappedGear = min(5, br64MaxCustomGear(forInputVoltsTier: latestInputVoltsTier))
+                    return [
+                        br64TableModeCommand(enabled: false),
+                        br64WorkModeCommand(.custom, gear: cappedGear)
+                    ]
+                }
+                // Default hardware-verified peak on BR64 FW 1.1.9: Custom Gear 5 (`0x04 0x05`) delivers
                 // the full 40W (`0x28`, ~5700 RPM) peak, whereas the Overclock preset (`0x01 0x00`)
                 // stays capped at ~25W (`0x19`). Cap custom gear by negotiated USB-PD tier.
                 let rawGear = v2Intensity(for: mode, fanPercent: targetSpeed)
@@ -587,6 +613,15 @@ final class BlackSharkDriver: CoolerDriver {
         }
     }
 
+    /// Whether the BR64 Peltier (TEC) is really drawing power, from hardware evidence only:
+    /// a confirmed desk/table mode (`85 07 08 00 01`) means paused; otherwise live watts decide
+    /// (`2W` = fan only / TEC idle, `8W..40W` = TEC running).
+    static func br64TecActive(tableMode: Bool?, watts: Int?) -> Bool? {
+        if tableMode == true { return false }
+        if let watts { return watts >= 5 }
+        return tableMode.map { !$0 }
+    }
+
     /// Parses raw notification bytes from `0xA002`.
     func parseUpdate(_ bytes: [UInt8]) -> DriverUpdate {
         guard bytes.count > 2 else { return .none }
@@ -612,7 +647,8 @@ final class BlackSharkDriver: CoolerDriver {
                 ambientC: 0,
                 fanRPM: fanRPM,
                 watts: watts,
-                inputVoltsTier: vinTier
+                inputVoltsTier: vinTier,
+                tecActive: isBR64Telemetry ? Self.br64TecActive(tableMode: reportedTableMode, watts: watts) : nil
             )
             return .telemetry(telemetry)
         }
@@ -640,6 +676,7 @@ final class BlackSharkDriver: CoolerDriver {
                 }
             }
             if bytes[1] == 0x07 && bytes[2] == 0x08 && bytes.count >= 5 {
+                reportedTableMode = (bytes[4] == 0x01)
                 return bytes[4] == 0x01 ? .mode(.off) : .none
             }
             if bytes[1] == 0x06 && (bytes[2] == 0x08 || bytes[2] == 0x18) && bytes.count >= 5 {
@@ -728,6 +765,8 @@ final class BlackSharkDriver: CoolerDriver {
         reportedWorkMode = nil
         reportedWorkGear = nil
         reportedLowTecEnabled = nil
+        reportedTableMode = nil
+        preferNativeOverclock = false
         writeChar = nil
         readChar = nil
         peripheral = nil

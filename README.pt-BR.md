@@ -64,7 +64,7 @@ Coolers comuns de celular de **10W a 15W** não têm potência de bombeamento de
 
 ## 🚀 Principais Recursos
 
-### 🧠 Piloto Automático Step-Ladder em 4 Estágios (v3.1)
+### 🧠 Piloto Automático Step-Ladder em 4 Estágios (v3.2)
 - **Projetado para Apple Silicon:** Substitui curvas contínuas imprevisíveis por 4 estágios determinísticos calibrados para o comportamento térmico dos chips M1–M4:
   - **Standby (< 40°C):** Ventoinha a 0% / TEC 0W em repouso e navegação leve.
   - **Tier 1 — Quiet (≥ 40°C):** 40% ventoinha (`.low`) com liberação abaixo de 38°C.

@@ -27,6 +27,24 @@ enum AppMode: String, CaseIterable {
     }
 }
 
+/// Sub-profile for `.turbo` on coolers that expose a distinct factory firmware Overclock preset
+/// alongside manual peak gear (Black Shark MagCooler 6 Max / BR64).
+enum TurboPreset: String, CaseIterable, Codable {
+    /// Manual peak gear (`Custom Gear 5`, `0x04 0x05` — full 40W on BR64).
+    case maxPower
+    /// Factory default firmware Overclock preset (`0x01 0x00` — ~25W MCU-regulated curve on BR64).
+    case nativeOverclock
+
+    init(persisted raw: String?) {
+        switch raw {
+        case TurboPreset.nativeOverclock.rawValue:
+            self = .nativeOverclock
+        default:
+            self = .maxPower
+        }
+    }
+}
+
 
 /// macOS's own thermal pressure level, from `ProcessInfo.thermalState`.
 ///
