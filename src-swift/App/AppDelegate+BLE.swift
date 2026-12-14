@@ -57,6 +57,10 @@ extension AppDelegate: CoolerBLEManagerDelegate {
     }
 
     private func onCoolerConnected(_ cooler: CoolerBLEManager.ConnectedCoolerInfo) {
+        guard !isPoweringDown else {
+            EventLogger.record("connected (\(cooler.profile.modelName)) during sleep/power-down — deferring sync until wake")
+            return
+        }
         sampleThermal()
         let isAdditional = ble.connectedCount > 1
 
@@ -68,7 +72,7 @@ extension AppDelegate: CoolerBLEManagerDelegate {
             if cooler.supportsLowTec {
                 EventLogger.record("connected (\(cooler.profile.modelName)) — deferring \(appMode.rawValue) sync 1.00s for BR64 initial state readback")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.00) { [weak self] in
-                    guard let self, self.ble.isConnected else { return }
+                    guard let self, !self.isPoweringDown, self.ble.isConnected else { return }
                     EventLogger.record("connected — syncing \(self.appMode.rawValue) mode to hardware")
                     self.syncHardwareToActiveMode(force: true)
                 }
@@ -80,7 +84,7 @@ extension AppDelegate: CoolerBLEManagerDelegate {
             // Secondary cooler joining in Multi-Cooler mode: apply its own saved config
             // (or seeded default) without disrupting already-running coolers.
             let syncJoined: () -> Void = { [weak self] in
-                guard let self, self.ble.coolerInfo(id: cooler.id)?.isConnected == true else { return }
+                guard let self, !self.isPoweringDown, self.ble.coolerInfo(id: cooler.id)?.isConnected == true else { return }
                 let cfg = self.configForCooler(id: cooler.id)
                 if cfg.appMode == .auto {
                     let joinedCurve = StepLadderCurve.forProfile(cooler.profile)

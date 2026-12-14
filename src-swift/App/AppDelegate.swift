@@ -882,6 +882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ThermalMonitor.invalidateCache()
         sampleThermal()
         sampleBattery()
+        ble.resumeAfterWake()
         syncHardwareToActiveMode(force: true)
         scheduleLedReassertion()
         refresh()

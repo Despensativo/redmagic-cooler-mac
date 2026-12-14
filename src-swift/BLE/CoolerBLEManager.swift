@@ -435,6 +435,27 @@ final class CoolerBLEManager: NSObject {
 
     // ── Connection lifecycle ─────────────────────────────────────────────────
 
+    /// Whether an existing session is actively linked or mid-handshake and should
+    /// not be disturbed by a reconnect trigger.
+    ///
+    /// `.reconnecting` only represents a backoff wait (not an active link): skip it
+    /// only when a backoff timer is actually armed and the call was not an explicit
+    /// user/wake retry. A `.reconnecting` session with `hasPendingReconnect == false`
+    /// is stalled and must always retry immediately.
+    static func shouldSkipSessionReconnect(phase: ConnectionPhase,
+                                           hasPendingReconnect: Bool,
+                                           userInitiated: Bool) -> Bool {
+        if phase.isConnected { return true }
+        switch phase {
+        case .connecting, .discoveringServices, .discoveringCharacteristics:
+            return true
+        case .reconnecting:
+            return !userInitiated && hasPendingReconnect
+        default:
+            return false
+        }
+    }
+
     /// Reconnects to saved cooler(s), or scans so the user can choose one when none are saved.
     func startScanning(userInitiated: Bool = false, forceDiscovery: Bool = false) {
         connectionRequested = true
@@ -471,7 +492,10 @@ final class CoolerBLEManager: NSObject {
                 guard let matchedProfile = resolveProfile(for: known, savedProfileId: record.profileId) else {
                     continue
                 }
-                if let existing = sessions[uuid], existing.phase.isConnected || existing.phase.isBusy {
+                if let existing = sessions[uuid],
+                   Self.shouldSkipSessionReconnect(phase: existing.phase,
+                                                   hasPendingReconnect: existing.pendingReconnect != nil,
+                                                   userInitiated: userInitiated) {
                     initiatedAny = true
                     continue
                 }
@@ -487,6 +511,13 @@ final class CoolerBLEManager: NSObject {
         }
 
         beginDiscoveryScan(central: central, additive: false)
+    }
+
+    /// Kicks immediate reconnection for any disconnected saved cooler after Mac wake.
+    /// Connected sessions are left undisturbed; stalled/backing-off sessions retry now.
+    func resumeAfterWake() {
+        guard hasKnownDevice else { return }
+        startScanning(userInitiated: true)
     }
 
     /// Starts a BLE discovery scan to add another simultaneous cooler without dropping active links.
@@ -793,7 +824,14 @@ final class CoolerBLEManager: NSObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self, let s = self.sessions[id], !s.userRemoved else { return }
             s.pendingReconnect = nil
-            guard let central = self.central, central.state == .poweredOn else { return }
+            guard let central = self.central, central.state == .poweredOn else {
+                // Bluetooth went offline while waiting; clear phase so `.poweredOn`
+                // cannot mistake this session for an active reconnect.
+                s.phase = .idle
+                self.connectionRequested = true
+                self.recomputeAggregatePhase()
+                return
+            }
             self.beginConnect(session: s)
         }
         session.pendingReconnect = work
@@ -936,12 +974,38 @@ final class CoolerBLEManager: NSObject {
 
 extension CoolerBLEManager: CBCentralManagerDelegate {
 
+    /// Tears down all in-flight timers and stale `CBPeripheral` sessions when the
+    /// macOS Bluetooth controller powers off (e.g. Mac sleep, manual BT toggle) or
+    /// resets. CoreBluetooth invalidates peripheral handles across `.poweredOff`/
+    /// `.resetting`, so keeping old `.reconnecting`/`.connecting` sessions would
+    /// zombify auto-reconnect when `.poweredOn` returns.
+    private func resetSessionsForAdapterOffline() {
+        cancelGlobalTimers()
+        isScanning = false
+        additiveDiscoveryActive = false
+        rescanAfterDisconnect = false
+        for session in orderedSessions {
+            session.cancelTimers()
+            session.driver.disconnect()
+            session.telemetry = nil
+            session.lowTecEnabled = nil
+            session.mountAttached = nil
+            session.consecutiveTimeouts = 0
+            session.cancellingTimedOutConnect = false
+            session.clearingStaleLink = false
+            session.phase = .idle
+        }
+        sessions.removeAll()
+        sessionOrder.removeAll()
+        recomputeAggregatePhase()
+    }
+
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         EventLogger.record("BLE — centralManagerDidUpdateState: \(central.state.rawValue)")
         switch central.state {
         case .poweredOn:
             EventLogger.record("BLE — adapter powered on")
-            if connectionRequested {
+            if connectionRequested || hasKnownDevice {
                 if additiveDiscoveryActive {
                     scanToAddDevice()
                 } else {
@@ -952,17 +1016,17 @@ extension CoolerBLEManager: CBCentralManagerDelegate {
             }
         case .poweredOff:
             EventLogger.record("BLE — adapter powered off")
-            isScanning = false
-            recomputeAggregatePhase()
+            resetSessionsForAdapterOffline()
+        case .resetting:
+            EventLogger.record("BLE — adapter resetting")
+            resetSessionsForAdapterOffline()
         case .unauthorized:
             EventLogger.record("BLE — unauthorized; grant Bluetooth access in "
                              + "System Settings → Privacy & Security → Bluetooth")
-            isScanning = false
-            recomputeAggregatePhase()
+            resetSessionsForAdapterOffline()
         case .unsupported:
             EventLogger.record("BLE — unsupported on this hardware")
-            isScanning = false
-            recomputeAggregatePhase()
+            resetSessionsForAdapterOffline()
         default:
             recomputeAggregatePhase()
         }

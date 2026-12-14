@@ -480,16 +480,21 @@ extension AppDelegate {
     // ── Connection ───────────────────────────────────────────────────────────
 
     @objc func connectDevice() {
-        // Restarting the scan during an in-flight attempt cancels that attempt.
-        // Let it finish instead.
-        guard !ble.phase.isBusy else { return }
+        guard ble.phase.allowsConnectAction else { return }
 
-        // Reconnect to the saved cooler and, once linked, command it off as a
-        // known starting state — see `turnOffOnConnect`. Deliberately *not*
-        // resetForRescan(), which forgets the device; that's "Change Device".
-        prepareForExplicitConnection()
-        ble.startScanning(userInitiated: true)
-        EventLogger.record("connect requested")
+        if ble.phase == .reconnecting {
+            // Already auto-reconnecting on a backoff timer — retry immediately
+            // without wiping the user's active Auto/Turbo/Manual mode.
+            ble.startScanning(userInitiated: true)
+            EventLogger.record("reconnect requested (immediate retry)")
+        } else {
+            // Reconnect to the saved cooler and, once linked, command it off as a
+            // known starting state — see `turnOffOnConnect`. Deliberately *not*
+            // resetForRescan(), which forgets the device; that's "Change Device".
+            prepareForExplicitConnection()
+            ble.startScanning(userInitiated: true)
+            EventLogger.record("connect requested")
+        }
         refresh()
     }
 

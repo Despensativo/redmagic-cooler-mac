@@ -65,7 +65,7 @@ final class StatusCardView: PanelRowView {
     private static let rowStatFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
 
     private static let versionText: String? =
-        "v\((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "3.2")"
+        "v\((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "3.2.1")"
 
     init(width: CGFloat) {
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: Self.compactHeight))

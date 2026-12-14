@@ -1144,6 +1144,27 @@ func runTests() {
         print("  ✅ BatteryMonitor live read: no internal battery (desktop Mac path)")
     }
 
+    // S. BLE Sleep / PoweredOff Reconnect Resilience (v3.2.1 Build 52)
+    assert(CoolerBLEManager.shouldSkipSessionReconnect(phase: .ready, hasPendingReconnect: false, userInitiated: true),
+           "Connected session must never be interrupted")
+    assert(CoolerBLEManager.shouldSkipSessionReconnect(phase: .connecting(name: "6 Max"), hasPendingReconnect: false, userInitiated: true),
+           "Active in-flight connect handshake must not be interrupted")
+    assert(CoolerBLEManager.shouldSkipSessionReconnect(phase: .discoveringServices, hasPendingReconnect: false, userInitiated: false),
+           "Active service discovery must not be interrupted")
+    assert(CoolerBLEManager.shouldSkipSessionReconnect(phase: .reconnecting, hasPendingReconnect: true, userInitiated: false),
+           "Armed backoff wait should not be re-triggered by automatic scan")
+    assert(!CoolerBLEManager.shouldSkipSessionReconnect(phase: .reconnecting, hasPendingReconnect: false, userInitiated: false),
+           "Zombie .reconnecting session with no armed timer must NEVER be skipped")
+    assert(!CoolerBLEManager.shouldSkipSessionReconnect(phase: .reconnecting, hasPendingReconnect: true, userInitiated: true),
+           "Explicit user/wake retry must immediately break out of .reconnecting backoff wait")
+    assert(!CoolerBLEManager.shouldSkipSessionReconnect(phase: .idle, hasPendingReconnect: false, userInitiated: false),
+           "Idle session must always connect")
+    assert(ConnectionPhase.reconnecting.allowsConnectAction && ConnectionPhase.reconnecting.connectButtonTitle == "Reconnect",
+           "Reconnecting state must allow immediate manual retry from the panel")
+    assert(!ConnectionPhase.connecting(name: "6 Max").allowsConnectAction,
+           "In-flight connect must stay non-reentrant")
+    print("  ✅ BLE Sleep / Adapter-Off Reconnect Resilience: zombie .reconnecting guard & immediate wake/manual retry verified")
+
     print("\n🎉 ALL TESTS PASSED! Deterministic Step-Ladder, Asymmetric Hysteresis, Dwell & Velocity Bypass, Universal Condensation Safety Governor & Multi-Brand Isolation verified.")
 }
 
